@@ -1,6 +1,6 @@
 # FEEDARCH
 
-Experimental feedback processor. Version 0.8.0 contains **Phases 1 to 7**: the
+Experimental feedback processor. Version 0.9.0 contains **Phases 1 to 8**: the
 framework-independent DSP core with eight stereo feedback lines and the 8 x 8 matrix. There is no
 plugin or GUI yet.
 
@@ -17,6 +17,7 @@ The thread build is slow; `feedarch_tests --only thread` runs just the test that
 
 ## Listen
 
+    build/feedarch_scenes scenes.wav      # scenes and morph, recorded with the capture engine
     build/feedarch_random random.wav 1    # RANDOM ALL from a seed, then MUTATE
     build/feedarch_infinite infinite.wav    # INFINITE and memory
     build/feedarch_evolve evolve.wav    # LFOs, a timeline and autonomous evolution
@@ -80,6 +81,11 @@ Run `feedarch_render` without arguments to list the parameters.
   repeated ones. Levels, mix, mute, solo, freeze, INFINITE, memory and the seed are never touched.
 - Mutate (`MutateEngine.h`): changes a sound step by step. With `preserveCharacter` it never strays
   further from the original than the depth allows, however long it runs.
+- Scenes (`SceneManager.h`): four complete sounds. `scene.select` glides to one in `scene.time`
+  seconds; `scene.morph` blends it into `scene.morph.to`. After a change in `SceneManager`, send
+  `bank()` to `AudioEngine::setScenes()`. Levels, mix, INFINITE, memory and the seed stay yours.
+- Capture (`AudioEngine::capture()`): records the output or only the lines to WAV (16, 24 or 32-bit
+  float), with pause and resume. A slow disk loses counted samples but never stops the sound.
 - `ParameterStore::setAll()` applies a whole configuration at once.
 - The matrix: `line2.from5=60` sends line 5 into line 2. All 64 connections work, -120 to 120 %;
   a line's connection to itself is its feedback control. Sends are taken before width, pan, output
@@ -94,6 +100,9 @@ Run `feedarch_render` without arguments to list the parameters.
 
 ## Known limits
 
+- Types and switches cannot glide between scenes; they change halfway through.
+- A scene glide does not replace what is already in the loops.
+- "Lines only" recordings can exceed 0 dBFS. Use 32-bit float for them.
 - Listening to a candidate takes one to two seconds and a second engine's memory (about 70 MB at
   48 kHz). It must run in the background.
 - A seed gives the same result only from the same starting configuration, locks and version. The

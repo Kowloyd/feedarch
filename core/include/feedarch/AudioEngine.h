@@ -4,6 +4,8 @@
 #include "feedarch/MasterProcessor.h"
 #include "feedarch/MemoryEngine.h"
 #include "feedarch/Parameters.h"
+#include "feedarch/SceneManager.h"
+#include "feedarch/SoundCaptureEngine.h"
 
 namespace feedarch {
 
@@ -26,6 +28,12 @@ public:
 
     // Which parameters may evolve and how the timeline runs. One non-audio thread at a time.
     void setControlProgram(const ControlProgram& p) { programs_.post(p); }
+
+    // Scenes A to D, from SceneManager::bank(). One non-audio thread at a time.
+    void setScenes(const SceneBank& b) { scenes_.post(b); }
+
+    // Recording to a file; see SoundCaptureEngine.
+    SoundCaptureEngine& capture() noexcept { return capture_; }
 
     // Song position and tempo. Call on the audio thread before process(). Movement restarts
     // whenever the host starts playing or jumps, so every playback and bounce runs the same.
@@ -64,6 +72,9 @@ private:
     std::array<std::atomic<float>, kNumParams> sounding_{};
     ControlEngine control_;
     Mailbox<ControlProgram> programs_;
+    Mailbox<SceneBank> scenes_;
+    ScenePlayer scenePlayer_;
+    SoundCaptureEngine capture_;
     Transport transport_;
     bool moving_ = false, wasPlaying_ = false;
     double songPosition_ = 0.0;

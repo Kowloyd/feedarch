@@ -2,7 +2,7 @@
 
 December 22, 2026
 
-FEEDARCH is an eight-line feedback processor for VST3, AU and standalone, built on a C++20 core that depends on no plugin framework. Phases 1 to 7, the sound engine with evolution, INFINITE, memory, Randomize and Mutate, are built and tested. Scenes, capture, presets and the plugin itself are still to come.
+FEEDARCH is an eight-line feedback processor for VST3, AU and standalone, built on a C++20 core that depends on no plugin framework. Phases 1 to 8, the sound engine with evolution, INFINITE, memory, Randomize, Mutate, scenes and recording, are built and tested. Presets and the plugin itself are still to come.
 
 ## Decisions
 
@@ -345,3 +345,38 @@ Output level, limiter, global mix, input level, mute, solo, freeze, INFINITE, me
 
 - Listening to one candidate takes one to two seconds and about 70 MB of extra memory, in the background.
 - A seed repeats its result only from the same starting configuration, locks and version. The history therefore stores the complete values.
+
+## Phase 8 status and measured results
+
+Phase 8 passes its gate: scene changes add no clicks, and a recorded file matches the output.
+
+| Function | What it does |
+| --- | --- |
+| Scenes A to D | Store four complete sounds; copy, swap, clear, name, and load one back onto the knobs |
+| Scene select | Glides from what is sounding now to the chosen scene in 0.02 to 60 seconds, even in the middle of another glide |
+| Scene Morph | Blends the selected scene into another one, by hand or by automation |
+| Sound Capture | Records the output, or only the lines, as WAV: 16-bit, 24-bit or 32-bit float, with pause and resume |
+
+A line that is on in only one scene fades in or out with its own settings. Output level, limiter, global mix, INFINITE, memory and the seed belong to the player and never change with a scene. A jump in the song goes straight to the selected scene.
+
+Recording never blocks the sound. The audio thread writes to a four-second buffer and a separate thread writes the file. If the disk cannot keep up, lost samples are counted and reported.
+
+| Check | Result |
+| --- | --- |
+| Seven scene changes on a held tone (roughness, pure tone about 1) | 1.12 with changes, 1.18 without |
+| Changes of loop length during a glide | 2.1 at most, from crossfades between delay times |
+| 20 simulated minutes of random scenes and morphs | No invalid samples, never above −1 dBFS, no silent stretch |
+| 32-bit float recording against the output | Identical |
+| 24-bit and 16-bit recording | Correct to the last bit of rounding |
+| Same scene changes with different buffer sizes | Identical output |
+| Phase 6 demo rendered with the Phase 7 and Phase 8 engines | Identical file |
+
+**Fault found and fixed.** The first scene chosen after start-up jumped instead of gliding.
+
+### Known limits after Phase 8
+
+- Types and switches, such as the filter type, cannot glide. They change halfway, with a short crossfade inside the module.
+- A glide does not replace what is already in the loops. Older sound fades at the pace of its feedback.
+- If the program crashes during a recording, the file is complete only up to the last few seconds.
+- Files above 4 GB continue in a second file, because WAV cannot hold more.
+- Lines Only is recorded before the global mix, output level and limiter, so it can exceed 0 dBFS. Use 32-bit float for it.

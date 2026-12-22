@@ -38,7 +38,8 @@ inline constexpr std::size_t kNumSoundParams = kNumGlobalParams + kNumLines * kN
 
 enum class ControlParam : std::size_t {
     Seed, Evolution, EvolutionSpeed, Complexity, Randomness, MutationDepth, Stability, Growth, Decay, EvolutionAmount,
-    SculptorMode, SculptorTime, SculptorIntensity, Timeline, TimelineLoop, Count
+    SculptorMode, SculptorTime, SculptorIntensity, Timeline, TimelineLoop,
+    SceneSelect, SceneTime, SceneMorph, SceneMorphTo, Count
 };
 enum class LfoParam : std::size_t { Shape, Rate, Sync, Division, Count };
 enum class FollowerParam : std::size_t { Source, Attack, Release, Gain, Count };
@@ -201,6 +202,10 @@ constexpr std::array<ParameterInfo, kNumParams> makeParameterInfo() {
     add(0x4C, "sculptor.intensity", "%", 0, 100, 70);
     add(0x4D, "timeline", "switch", 0, 1, 0);
     add(0x4E, "timeline.loop", "switch", 0, 1, 0);
+    add(0x4F, "scene.select", "choice", 0, 4, 0); // off, A, B, C, D
+    add(0x50, "scene.time", "s", 0.02f, 60, 2);
+    add(0x51, "scene.morph", "%", 0, 100, 0);
+    add(0x52, "scene.morph.to", "choice", 0, 3, 1); // A, B, C, D
     for (int n = 1; n <= kNumLfos; ++n) {
         const auto base = 0x58u + 8u * static_cast<std::uint32_t>(n);
         add(base + 0, "lfo#.shape", "choice", 0, 5, 0, n); // see LfoShape

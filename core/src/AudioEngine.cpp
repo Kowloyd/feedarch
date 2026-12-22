@@ -25,6 +25,8 @@ bool AudioEngine::prepare(double sampleRate) {
     infinite_.prepare(sampleRate);
     memory_.prepare(sampleRate);
     control_.prepare(sampleRate);
+    scenePlayer_.prepare(control_.stepSamples() / sampleRate);
+    capture_.prepare(sampleRate);
     sampleRate_ = sampleRate;
     matrix_.prepare(sampleRate);
     limiter_.prepare(sampleRate, 0.002, 0.15, kOutputCeiling);
@@ -44,6 +46,7 @@ void AudioEngine::reset() noexcept {
     inputDcL_.reset();
     inputDcR_.reset();
     snapNext_ = true;
+    scenePlayer_.snap();
     moving_ = false;
     untilStep_ = 0;
 }
@@ -167,7 +170,8 @@ void AudioEngine::applyChanges(const ParameterValues& before) noexcept {
 void AudioEngine::followTransport(int numSamples) noexcept {
     const bool jumped = transport_.playing && (!wasPlaying_ || std::abs(transport_.seconds - songPosition_) > 0.02);
     if (jumped || snapNext_) {
-        control_.restart(base_, transport_);
+        scenePlayer_.snap(); // a jump in the song does not glide
+        control_.restart(scenePlayer_.active(base_) ? scenePlayer_.step(base_) : base_, transport_);
         bool silent = quietFor_ > 0.1 * sampleRate_ && !keepSound_;
         for (auto& line : lines_) silent &= line.restartMovement();
         // Nothing sounds, so every control may jump to its starting value instead of gliding there
@@ -186,7 +190,7 @@ void AudioEngine::followTransport(int numSamples) noexcept {
 
 void AudioEngine::controlStep() noexcept {
     previous_ = value_;
-    control_.step(base_, inputPeak_, outputPeak_, value_);
+    control_.step(scenePlayer_.active(base_) ? scenePlayer_.step(base_) : base_, inputPeak_, outputPeak_, value_);
     inputPeak_ = outputPeak_ = 0.0;
     untilStep_ = control_.stepSamples();
     if (snapNext_ || !moving_) applyParameters(snapNext_);
@@ -203,8 +207,10 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
     const DenormalGuard denormals;
     params_.readAll(base_);
     if (const ControlProgram* program = programs_.take()) control_.setProgram(*program);
+    if (const SceneBank* bank = scenes_.take()) scenePlayer_.setBank(*bank);
     followTransport(numSamples);
-    const bool moving = ControlEngine::active(base_);
+    if (!scenePlayer_.active(base_)) scenePlayer_.rest();
+    const bool moving = ControlEngine::active(base_) || scenePlayer_.active(base_);
     if (!moving) {
         value_ = base_;
         applyParameters(snapNext_);
@@ -220,6 +226,8 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
     std::array<LoopEnergy, kNumLines> energy;
     std::array<double, kNumLines> hold;
     double lowestHold = 1.0;
+    const bool capturing = capture_.wants(CaptureSource::LinesOnly), capturingOutput = capture_.wants(CaptureSource::Output) && numOut > 0;
+    float takenL[kChunk], takenR[kChunk];
 
     for (int start = 0, n = 0; start < numSamples; start += n) {
         n = std::min(kChunk, numSamples - start);
@@ -289,6 +297,10 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
             outputPeak_ = std::max(outputPeak_, wetPeak);
             if (wetPeak > 3e-5) keepSound_ = false;
             quietFor_ = wetPeak > 3e-5 ? 0 : std::min(quietFor_ + 1, 1 << 30);
+            if (capturing) {
+                takenL[i] = static_cast<float>(wet[i].l);
+                takenR[i] = static_cast<float>(wet[i].r);
+            }
             const double d = dryGain_.next(), w = wetGain_.next(), o = outputGain_.next();
             const Stereo y = limiter_.process({o * (d * dry[i].l + w * wet[i].l), o * (d * dry[i].r + w * wet[i].r)});
             if (numOut == 1) {
@@ -298,6 +310,8 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
                 out[1][start + i] = toFloat(y.r);
             }
         }
+        if (capturing) capture_.push(takenL, takenR, n);
+        if (capturingOutput) capture_.push(out[0] + start, out[numOut > 1 ? 1 : 0] + start, n);
     }
     moving_ = moving;
     governorGain_.store(static_cast<float>(lowestHold), std::memory_order_relaxed);
