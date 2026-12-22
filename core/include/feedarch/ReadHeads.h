@@ -44,7 +44,7 @@ public:
     struct Settings {
         double amount = 0.0, speed = 0.5, segmentMs = 200.0;
     };
-    void prepare(double sampleRate) noexcept;
+    void prepare(double sampleRate, double phase) noexcept; // phase 0-1 staggers the lines
     void reset() noexcept;
     void apply(const Settings& s, bool snap) noexcept;
     bool active() const noexcept { return !amount_.settledAt(0.0); }
@@ -57,7 +57,7 @@ private:
     void restart(std::size_t head, const History& h, double loopDelay, int ahead) noexcept;
     Settings s_;
     Smoother amount_;
-    double sampleRate_ = 48000.0, lag_ = 0.0;
+    double sampleRate_ = 48000.0, lag_ = 0.0, phase_ = 0.0;
     std::array<Head, 2> heads_{};
     int position_ = 0, half_ = 1, alignRange_ = 1, alignStep_ = 1;
     bool fresh_ = true;
@@ -91,6 +91,7 @@ private:
     Random random_;
     std::uint32_t seed_ = 1;
     double sampleRate_ = 48000.0, untilNext_ = 0.0;
+    double grainPower_ = 0.0, cloudPower_ = 0.0, powerK_ = 0.0;
 };
 
 } // namespace feedarch

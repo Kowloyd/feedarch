@@ -18,7 +18,8 @@ static_assert(kParameterInfo[static_cast<std::size_t>(lineParam(0, LineParam::De
 bool AudioEngine::prepare(double sampleRate) {
     ready_ = false;
     if (!(sampleRate >= 44100.0 && sampleRate <= 192000.0)) return false;
-    for (auto& line : lines_) line.prepare(sampleRate);
+    for (int i = 0; i < kNumLines; ++i) lines_[static_cast<std::size_t>(i)].prepare(sampleRate, i);
+    master_.prepare(sampleRate);
     matrix_.prepare(sampleRate);
     limiter_.prepare(sampleRate, 0.002, 0.15, kOutputCeiling);
     for (auto* s : {&inputGain_, &dryGain_, &wetGain_, &outputGain_}) s->prepare(sampleRate, 0.02);
@@ -30,6 +31,7 @@ bool AudioEngine::prepare(double sampleRate) {
 
 void AudioEngine::reset() noexcept {
     for (auto& line : lines_) line.reset();
+    master_.reset();
     limiter_.reset();
     inputDcL_.reset();
     inputDcR_.reset();
@@ -70,6 +72,13 @@ void AudioEngine::readParameters(bool snap) noexcept {
         s.resonator.amount = get(LineParam::Resonator) * 0.01;
         s.resonator.hz = get(LineParam::ResonatorTune);
         s.resonator.decay = get(LineParam::ResonatorDecay);
+        s.grain = {get(LineParam::Grain) * 0.01, get(LineParam::GrainSize), get(LineParam::GrainDensity), get(LineParam::GrainSpray),
+                   get(LineParam::GrainReverse) * 0.01, get(LineParam::GrainScatter), s.semitones};
+        s.time = {get(LineParam::Time) * 0.01, get(LineParam::TimeSpeed) * 0.01, get(LineParam::TimeSegment)};
+        s.spectral = {get(LineParam::Spectral) * 0.01, get(LineParam::SpectralSmear) * 0.01, get(LineParam::SpectralShift),
+                      get(LineParam::SpectralWarp) * 0.01, on(i, LineParam::SpectralFreeze)};
+        s.space = {get(LineParam::Diffusion) * 0.01, get(LineParam::SpaceSize) * 0.01, get(LineParam::Swirl) * 0.01,
+                   get(LineParam::Distance) * 0.01, get(LineParam::Movement) * 0.01, get(LineParam::MoveRate)};
         s.modDepth = get(LineParam::ModDepth) * 0.01;
         s.modHz = get(LineParam::ModRate);
         s.width = get(LineParam::Width) * 0.01;
@@ -82,6 +91,21 @@ void AudioEngine::readParameters(bool snap) noexcept {
             gains[static_cast<std::size_t>(i)][static_cast<std::size_t>(from)] = static_cast<double>(params_.get(sendParam(from, i))) * 0.01;
     }
     matrix_.apply(gains, recirculating, snap);
+    const auto global = [this](Param p) { return static_cast<double>(params_.get(p)); };
+    MasterProcessor::Settings m;
+    m.filterType = static_cast<FilterType>(choice(global(Param::MasterFilterType)));
+    m.filterHz = global(Param::MasterFilter);
+    m.resonance = global(Param::MasterResonance) * 0.01;
+    m.saturation = global(Param::MasterSaturation) * 0.01;
+    m.compressor = global(Param::MasterCompressor) * 0.01;
+    m.width = global(Param::MasterWidth) * 0.01;
+    m.movement = global(Param::MasterMovement) * 0.01;
+    m.moveHz = global(Param::MasterMoveRate);
+    m.reverb = global(Param::Reverb) * 0.01;
+    m.reverbSize = global(Param::ReverbSize) * 0.01;
+    m.reverbSeconds = global(Param::ReverbDecay);
+    m.reverbDampingHz = global(Param::ReverbDamping);
+    master_.apply(m, snap);
     loopGain_.store(static_cast<float>(matrix_.loopGain()), std::memory_order_relaxed);
 }
 
@@ -136,6 +160,7 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
             if (running & 1u << k) lines_[static_cast<std::size_t>(k)].addOutput(send, loop[k], wet, n);
 
         for (int i = 0; i < n; ++i) {
+            wet[i] = master_.process(wet[i]);
             const double d = dryGain_.next(), w = wetGain_.next(), o = outputGain_.next();
             const Stereo y = limiter_.process({o * (d * dry[i].l + w * wet[i].l), o * (d * dry[i].r + w * wet[i].r)});
             if (numOut == 1) {

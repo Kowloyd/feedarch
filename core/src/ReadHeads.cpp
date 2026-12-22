@@ -7,9 +7,9 @@ int alignHeads(const History& h, std::ptrdiff_t mine, std::ptrdiff_t other, int 
     const auto match = [&](int offset) {
         double cross = 0.0, power = 1e-12;
         for (int k = 0; k < range; k += step) {
-            const double a = mono(mine + offset + k);
-            cross += a * mono(other + k);
-            power += a * a;
+            const double v = mono(mine + offset + k);
+            cross += v * mono(other + k);
+            power += v * v;
         }
         return cross / std::sqrt(power);
     };
@@ -22,7 +22,25 @@ int alignHeads(const History& h, std::ptrdiff_t mine, std::ptrdiff_t other, int 
             best = offset;
         }
     };
-    for (int o = 0; o < range; o += step) consider(o);
+    // Coarse search on thinned-out copies, which is several times faster than reading the buffers.
+    constexpr std::size_t kMost = 256;
+    const auto points = std::min(kMost, static_cast<std::size_t>((range + step - 1) / step));
+    std::array<double, 2 * kMost> a;
+    std::array<double, kMost> b;
+    for (std::size_t i = 0; i < 2 * points; ++i) a[i] = mono(mine + static_cast<std::ptrdiff_t>(i) * step);
+    for (std::size_t i = 0; i < points; ++i) b[i] = mono(other + static_cast<std::ptrdiff_t>(i) * step);
+    for (std::size_t o = 0; o < points; ++o) {
+        double cross = 0.0, power = 1e-12;
+        for (std::size_t k = 0; k < points; ++k) {
+            cross += a[o + k] * b[k];
+            power += a[o + k] * a[o + k];
+        }
+        const double m = cross / std::sqrt(power);
+        if (m > bestMatch) {
+            bestMatch = m;
+            best = static_cast<int>(o) * step;
+        }
+    }
     const int coarse = best;
     for (int o = std::max(0, coarse - step + 1); o < std::min(range, coarse + step); ++o) consider(o);
     return best;
@@ -30,7 +48,8 @@ int alignHeads(const History& h, std::ptrdiff_t mine, std::ptrdiff_t other, int 
 
 // ---- time -----------------------------------------------------------------------------------
 
-void TimeProcessor::prepare(double sampleRate) noexcept {
+void TimeProcessor::prepare(double sampleRate, double phase) noexcept {
+    phase_ = phase;
     sampleRate_ = sampleRate;
     amount_.prepare(sampleRate, 0.03);
     alignRange_ = static_cast<int>(0.015 * sampleRate);
@@ -75,6 +94,7 @@ Stereo TimeProcessor::process(Stereo x, const History& h, double loopDelay, int 
     if (position_ == 0) {
         half_ = std::max(kChunk, static_cast<int>(0.0005 * s_.segmentMs * sampleRate_));
         restart(0, h, loopDelay, ahead);
+        if (fresh_) half_ += static_cast<int>(phase_ * half_); // lines take turns with the costly search
         if (fresh_) heads_[1] = heads_[0];
         fresh_ = false;
     } else if (position_ == half_) {
@@ -97,6 +117,7 @@ void GranularProcessor::prepare(double sampleRate, std::uint32_t seed) noexcept 
     seed_ = seed;
     amount_.prepare(sampleRate, 0.03);
     incoherence_.prepare(sampleRate, 0.1);
+    powerK_ = 1.0 - std::exp(-1.0 / (0.05 * sampleRate));
     reset();
 }
 
@@ -104,6 +125,7 @@ void GranularProcessor::reset() noexcept {
     for (auto& g : grains_) g.left = 0;
     random_.reseed(seed_);
     untilNext_ = 0.0;
+    grainPower_ = cloudPower_ = 0.0;
 }
 
 void GranularProcessor::apply(const Settings& s, bool snap) noexcept {
@@ -143,7 +165,7 @@ Stereo GranularProcessor::process(Stereo x, const History& h, double loopDelay, 
     }
     untilNext_ -= 1.0;
     Stereo y{};
-    double sum = 0.0, squares = 0.0;
+    double sum = 0.0, squares = 0.0, power = 0.0;
     for (auto& g : grains_) {
         if (g.left == 0) continue;
         const double w = 0.5 - 0.5 * g.c;
@@ -152,6 +174,7 @@ Stereo GranularProcessor::process(Stereo x, const History& h, double loopDelay, 
         y.r += w * v.r;
         sum += w;
         squares += w * w;
+        power += w * w * (v.l * v.l + v.r * v.r);
         const double c = g.c * g.dc - g.s * g.ds;
         g.s = g.s * g.dc + g.c * g.ds;
         g.c = c;
@@ -161,7 +184,18 @@ Stereo GranularProcessor::process(Stereo x, const History& h, double loopDelay, 
     // Unrelated grains add in power, identical ones in amplitude. Scale for the case at hand, so
     // that overlap makes the cloud denser but not louder.
     const double loudness = std::max(1.0, sum + incoherence * (std::sqrt(squares) - sum));
-    return {x.l + amount * (y.l / loudness - x.l), x.r + amount * (y.r / loudness - x.r)};
+    y = {y.l / loudness, y.r / loudness};
+    // Even scattered grains can fall into step, and a loop would find and build up exactly those
+    // tones. The cloud may therefore never be stronger than the average grain in it.
+    const double cover = std::min(1.0, sum);
+    if (squares > 0.0) power *= cover * cover / squares;
+    grainPower_ += (power - grainPower_) * powerK_;
+    cloudPower_ += (y.l * y.l + y.r * y.r - cloudPower_) * powerK_;
+    if (cloudPower_ > grainPower_) {
+        const double trim = std::sqrt(grainPower_ / cloudPower_);
+        y = {trim * y.l, trim * y.r};
+    }
+    return {x.l + amount * (y.l - x.l), x.r + amount * (y.r - x.r)};
 }
 
 } // namespace feedarch

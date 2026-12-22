@@ -12,6 +12,7 @@ void SpaceProcessor::prepare(double sampleRate) {
     for (std::size_t c = 0; c < 2; ++c)
         for (std::size_t i = 0; i < kStages; ++i) stages_[c][i].prepare(2.0 * 0.001 * kStageMs[c][i] * sampleRate + 4.0);
     for (auto* s : {&diffusion_, &swirl_, &distance_, &movement_, &moveHz_}) s->prepare(sampleRate, 0.05);
+    entry_.prepare(sampleRate, 0.03);
     airFor_ = -1.0;
     reset();
 }
@@ -30,6 +31,10 @@ void SpaceProcessor::apply(const Settings& s, bool snap) noexcept {
             if (idle) stages_[c][i].clear();
             stages_[c][i].setLength(0.001 * kStageMs[c][i] * s.size * sampleRate_, idle);
         }
+    if (idle) {
+        entry_.snap(snap ? 1.0 : 0.0);
+        entry_.setTarget(1.0);
+    }
     const auto to = [snap](Smoother& m, double v) { snap ? m.snap(v) : m.setTarget(v); };
     to(diffusion_, s.diffusion);
     to(swirl_, s.swirl);
@@ -41,7 +46,8 @@ void SpaceProcessor::apply(const Settings& s, bool snap) noexcept {
 Stereo SpaceProcessor::inLoop(Stereo x) noexcept {
     const double diffusion = diffusion_.next(), swirl = swirl_.next();
     if (diffusion > 0.0) {
-        double v[2] = {x.l, x.r};
+        const double entry = entry_.next();
+        double v[2] = {entry * x.l, entry * x.r};
         for (std::size_t c = 0; c < 2; ++c)
             for (auto& stage : stages_[c]) { // all-pass: spreads sound in time, keeps its energy
                 const double delayed = stage.read(), stored = v[c] + kStageGain * delayed;

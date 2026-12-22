@@ -556,6 +556,73 @@ static void testResonator() {
     }
 }
 
+// ---- Phase 4b: time, grains, spectrum, space, master ----------------------------------------
+static double bestMatch(const Buf& a, std::size_t ia, const Buf& b, std::size_t ib, std::size_t n) { // correlation, 1 = same shape
+    double ab = 0, aa = 1e-30, bb = 1e-30; for (std::size_t i = 0; i < n; ++i) { ab += double(a[ia + i]) * b[ib + i]; aa += double(a[ia + i]) * a[ia + i]; bb += double(b[ib + i]) * b[ib + i]; } return ab / std::sqrt(aa * bb); }
+
+static void testTime() {
+    const Buf x = noise(48000 * 6, 0.3f, 70);
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(kDelay, 200); p.set(0, L::Time, 100); p.set(0, L::TimeSpeed, 100); Out o; run(e, x, x, o);
+      const double m = bestMatch(o.l, 96000 + 9600 + std::size_t(e.latencySamples()), x, 96000, 48000); CHECK(m > 0.999, "normal speed changes the sound: %g", m); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(kDelay, 200); p.set(0, L::Time, 100); p.set(0, L::TimeSpeed, -100); p.set(0, L::TimeSegment, 200); Out o; run(e, x, x, o);
+      double best = 0; const std::size_t n = 2400; // some 50 ms of the output must be the input played backwards
+      Buf back(x.rbegin(), x.rend()); for (std::size_t at = 90000; at < 91200; at += 1200) for (std::size_t c = 0; c + n < back.size(); ++c) { double ab = 0; for (std::size_t i = 0; i < n; i += 16) ab += double(o.l[at + i]) * back[c + i]; if (std::abs(ab) > 0.5) best = std::max(best, bestMatch(o.l, at, back, c, n)); }
+      CHECK(best > 0.95, "not reversed: %g", best); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(kDelay, 200); p.set(0, L::Time, 100); p.set(0, L::TimeSpeed, 50); const Buf t = sine(48000 * 5, 440, 0.4); Out o; run(e, t, t, o);
+      const double level = toneLevel(&o.l[96000], 96000, 440) / 0.4; CHECK(level > 0.95, "stretching damages a steady tone: %g", level); }
+}
+
+static void testGrains() {
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(kDelay, 200); p.set(0, L::Grain, 100); p.set(0, L::GrainSpray, 0); p.set(0, L::GrainDensity, 60); p.set(0, L::GrainSize, 100); const Buf x = noise(96000, 0.3f, 71); Out o; run(e, x, x, o);
+      const double m = bestMatch(o.l, 48000 + 9600 + std::size_t(e.latencySamples()), x, 48000, 30000); CHECK(m > 0.99, "without spray the grains must rebuild the loop: %g", m); }
+    { double level[3]; int k = 0; for (float density : {10.0f, 40.0f, 100.0f}) { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(kDelay, 500); p.set(0, L::Grain, 100); p.set(0, L::GrainSpray, 400); p.set(0, L::GrainDensity, density); p.set(0, L::GrainSize, 120); const Buf x = noise(48000 * 5, 0.3f, 72); Out o; run(e, x, x, o); level[k++] = db(rms(&o.l[96000], 96000) / rms(x.data(), 96000)); }
+      std::printf("    cloud level at 10, 40, 100 grains per second: %.1f, %.1f, %.1f dB\n", level[0], level[1], level[2]); CHECK(std::abs(level[2]) < 1.5 && level[0] > -9, "density changes loudness"); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(0, L::Pitch, 12); p.set(0, L::Grain, 100); p.set(0, L::GrainDensity, 40); const Buf x = sine(48000 * 3, 500, 0.4); Out o; run(e, x, x, o);
+      double up = 0, down = 0; for (int f = -12; f <= 12; ++f) { up += std::pow(toneLevel(&o.l[48000], 48000, 1000 + 2 * f), 2); down += std::pow(toneLevel(&o.l[48000], 48000, 500 + 2 * f), 2); } CHECK(up > 100 * down, "grains ignore pitch"); }
+}
+
+static void testSpectral() {
+    for (double fs : {48000.0, 96000.0}) { // neutral: the loop keeps its time and its sound
+        AudioEngine e; e.prepare(fs); setAll(e, 300, 100, 20000, 100); auto& p = e.parameters(); p.set(0, L::Spectral, 100); Buf x = noise(std::size_t(fs * 3), 0.05f, 73); std::fill(x.begin() + long(fs * 0.25), x.end(), 0.0f); Out o; run(e, x, x, o);
+        const auto d = std::size_t(0.3 * fs), lat = std::size_t(e.latencySamples()), n = std::size_t(0.25 * fs); for (std::size_t k : {std::size_t(1), std::size_t(8)}) { const double m = bestMatch(o.l, k * d + lat, x, 0, n), g = rms(&o.l[k * d + lat], n) / rms(x.data(), n); CHECK(m > 0.999 && std::abs(g - 1) < 0.01, "pass %zu at %g Hz: match %g, level %g", k, fs, m, g); } }
+    { AudioEngine e; setAll(e, 400, 100, 20000, 100); e.prepare(48000); auto& p = e.parameters(); p.set(0, L::Spectral, 100); p.set(0, L::SpectralSmear, 100); Buf x = noise(48000 * 2, 0.1f, 76), silent(48000 * 60, 0.0f); Out o; run(e, x, x, o); run(e, silent, silent, o);
+      const double a = db(rms(&o.l[48000 * 4], 96000)), b = db(rms(&o.l[48000 * 57], 96000)); CHECK(b - a > -12 && b - a < 1, "a smeared 100 %% loop went from %.1f to %.1f dB in a minute", a, b); std::printf("    smeared 100 %% loop: %.1f dB, a minute later %.1f dB\n", a, b); }
+    const double bin = 48000.0 / 2048;
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(0, L::Spectral, 100); p.set(0, L::SpectralShift, 300); const Buf x = sine(48000 * 4, 1000, 0.4); Out o; run(e, x, x, o); const double hz = 1000 + std::round(300 / bin) * bin; const double g = toneLevel(&o.l[96000], 48000, hz) / 0.4;
+      CHECK(g > 0.9 && toneLevel(&o.l[96000], 48000, 1000) < 0.01, "shift: level %g", g); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(0, L::Spectral, 100); const Buf x = sine(48000 * 3, 700, 0.3), silent(48000 * 30, 0.0f); Out o; run(e, x, x, o); p.set(0, L::SpectralFreeze, 1); run(e, x, x, o); run(e, silent, silent, o);
+      const double a = toneLevel(&o.l[48000], 48000, 700), b = toneLevel(&o.l[48000 * 28], 48000, 700); CHECK(a > 0.25 && std::abs(b / a - 1) < 0.02, "spectral freeze: %g then %g", a, b);
+      p.set(0, L::SpectralFreeze, 0); run(e, silent, silent, o); CHECK(rms(&o.l[96000], 48000) < 1e-6, "freeze does not release"); }
+}
+
+static void testSpace() {
+    { SpaceProcessor s; s.prepare(48000); SpaceProcessor::Settings v; v.diffusion = 1; v.swirl = 0.37; s.apply(v, true); double e = 0; for (int i = 0; i < 48000 * 4; ++i) { const Stereo y = s.inLoop({i == 0 ? 1.0 : 0.0, 0}); e += y.l * y.l + y.r * y.r; } CHECK(std::abs(e - 1) < 1e-6, "diffusion and swirl must keep all energy: %g", e); }
+    { SpaceProcessor s; s.prepare(48000); SpaceProcessor::Settings v; v.distance = 1; s.apply(v, true); double e = 0; for (int i = 0; i < 9600; ++i) { const double t = 0.5 * std::sin(i * 0.02); const Stereo y = s.atOutput({t, t}); if (i > 4800) e = std::max(e, std::abs(y.l)); } CHECK(e > 0.08 && e < 0.13, "distance level %g", e); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(0, L::Movement, 100); p.set(0, L::MoveRate, 1); const Buf x = sine(48000 * 3, 500, 0.3); Out o; run(e, x, x, o); double lo = 9, hi = 0; for (std::size_t i = 48000; i + 2400 < o.l.size(); i += 2400) { const double v = rms(&o.l[i], 2400) / (rms(&o.r[i], 2400) + 1e-9); lo = std::min(lo, v); hi = std::max(hi, v); } CHECK(lo < 0.1 && hi > 10, "movement %g to %g", lo, hi); }
+}
+
+static void testNothingAmplifies() {
+    // Below 90 % feedback the governor is off. If any setting of the new modules added energy, some
+    // of these loops would grow or hang instead of fading out.
+    double worst = -999; for (unsigned seed = 0; seed < 60; ++seed) { std::mt19937 g(seed); std::uniform_real_distribution<float> u(0, 1); AudioEngine e; e.prepare(48000); setAll(e, 60 + 500 * u(g), 88, 20000, 100); auto& p = e.parameters();
+        for (int k = int(L::Grain); k < int(L::Count); ++k) if (u(g) < 0.6f) { const auto& i = kParameterInfo[std::size_t(lineParam(0, L(k)))]; p.set(0, L(k), i.min + u(g) * (i.max - i.min)); }
+        p.set(0, L::SpectralFreeze, 0); p.set(0, L::Distance, 0); p.set(0, L::OutputLevel, 0);
+        const Buf x = noise(24000, 0.2f, seed), silent(48000 * 30, 0.0f); Out o; run(e, x, x, o); const double start = rms(&o.l[4800], 19200); run(e, silent, silent, o); const double end = db(rms(&o.l[48000 * 28], 96000)); worst = std::max(worst, end); CHECK(end < -50, "seed %u still at %.1f dB after 28 s (started at %.1f)", seed, end, db(start)); }
+    std::printf("    60 random settings at 88 %% feedback: loudest after 28 s %.0f dB\n", worst);
+}
+
+static void testMaster() {
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(Param::MasterCompressor, 100); double out[2]; int k = 0; for (double a : {0.05, 0.5}) { const Buf x = sine(96000, 500, a); Out o; run(e, x, x, o); out[k++] = db(toneLevel(&o.l[48000], 48000, 500)); } CHECK(out[1] - out[0] < 8 && out[1] - out[0] > 2, "20 dB of input becomes %.1f dB", out[1] - out[0]); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(Param::Reverb, 100); p.set(Param::ReverbDecay, 2); p.set(Param::ReverbDamping, 20000); Buf x = noise(48000 * 4, 0.3f, 74); std::fill(x.begin() + 24000, x.end(), 0.0f); Out o; run(e, x, x, o); const double fall = db(rms(&o.l[48000], 9600) / rms(&o.l[48000 * 2], 9600)); CHECK(std::abs(fall - 30) < 5, "2 s reverb falls %.1f dB per second", fall); std::printf("    2 s reverb falls %.1f dB per second, theory 30\n", fall); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(Param::MasterFilter, 500); p.set(Param::MasterWidth, 0); const Buf l = sine(48000, 5000, 0.3), r = sine(48000, 100, 0.3); Out o; run(e, l, r, o); CHECK(o.l == o.r && toneLevel(&o.l[24000], 24000, 5000) < 0.005 && toneLevel(&o.l[24000], 24000, 100) > 0.14, "master filter and width"); }
+}
+
+static void testAllModulesBlocks() {
+    const auto build = [](AudioEngine& e) { e.prepare(44100); auto& p = e.parameters(); p.set(Param::Reverb, 40); p.set(Param::MasterCompressor, 50); p.set(Param::MasterMovement, 50);
+        for (int i = 0; i < 4; ++i) { p.set(i, L::Enabled, 1); p.set(i, L::Feedback, 90); p.set(i, L::Grain, 50); p.set(i, L::GrainScatter, 5); p.set(i, L::GrainReverse, 30); p.set(i, L::Time, 50); p.set(i, L::Spectral, i % 2 ? 60.0f : 0.0f); p.set(i, L::SpectralSmear, 50); p.set(i, L::Diffusion, 60); p.set(i, L::Saturation, 30); p.set(i, L::Movement, 40); p.set(i, L::Resonator, i == 2 ? 40.0f : 0.0f); } };
+    const Buf x = noise(44100, 0.3f, 75); Out ref; { AudioEngine e; build(e); run(e, x, x, ref, 44100); } for (int b : {1, 47, 512}) { AudioEngine e; build(e); Out o; run(e, x, x, o, b); CHECK(o.l == ref.l && o.r == ref.r, "block %d changed the sound", b); }
+}
+
 static double secondsFor(AudioEngine& e, const Buf& x, int blocks) {
     Buf a(x.size()), b(x.size()); const float* in[] = {x.data(), x.data()}; float* out[] = {a.data(), b.data()};
     const auto t = std::chrono::steady_clock::now();
@@ -568,12 +635,18 @@ static void testDenormals() {
     const Buf x = noise(512, 0.5f, 14), silent(512, 0.0f);
     const double live = secondsFor(e, x, 4000), tail = secondsFor(e, silent, 4000);
     std::printf("    tail / live cost %.2f; live cost %.2f %% of one core at 48 kHz\n", tail / live, 100 * live / (4000 * 512 / 48000.0));
-    AudioEngine full; full.prepare(48000);
+    static AudioEngine full; full.prepare(48000);
     for (int i = 0; i < kNumLines; ++i) { auto& p = full.parameters(); p.set(i, LineParam::Enabled, 1); p.set(i, LineParam::Pitch, 5); p.set(i, LineParam::ModDepth, 50); p.set(i, LineParam::Saturation, 50); p.set(i, LineParam::Feedback, 110); for (int j = 0; j < kNumLines; ++j) p.set(sendParam(i, j), 30); }
     std::printf("    eight lines, every control and all 64 connections: %.1f %% of one core at 48 kHz\n", 100 * secondsFor(full, x, 1000) / (1000 * 512 / 48000.0));
     for (float over : {0.0f, 1.0f, 2.0f, 3.0f}) { full.parameters().set(Param::Oversampling, over); secondsFor(full, x, 50); std::printf("      oversampling %gx: %.1f %%\n", std::exp2(double(over)), 100 * secondsFor(full, x, 1000) / (1000 * 512 / 48000.0)); }
     for (int i = 0; i < kNumLines; ++i) full.parameters().set(i, LineParam::Resonator, 50);
     full.parameters().set(Param::Oversampling, 2); secondsFor(full, x, 50); std::printf("      4x and eight resonators: %.1f %%\n", 100 * secondsFor(full, x, 1000) / (1000 * 512 / 48000.0));
+    for (int i = 0; i < kNumLines; ++i) { auto& p = full.parameters(); p.set(i, LineParam::Grain, 50); p.set(i, LineParam::GrainDensity, 60); p.set(i, LineParam::GrainSize, 200); p.set(i, LineParam::Time, 50); p.set(i, LineParam::Spectral, 50); p.set(i, LineParam::SpectralSmear, 50); p.set(i, LineParam::Diffusion, 50); }
+    full.parameters().set(Param::Reverb, 50); full.parameters().set(Param::MasterCompressor, 50); secondsFor(full, x, 300);
+    std::vector<double> times; times.reserve(8000); double total = 0; Buf oa(64), ob(64); const float* pin[] = {x.data(), x.data()}; float* pout[] = {oa.data(), ob.data()};
+    for (int i = 0; i < 8000; ++i) { const auto t = std::chrono::steady_clock::now(); full.process(pin, 2, pout, 2, 64); const double d = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); times.push_back(d); total += d; }
+    std::sort(times.begin(), times.end()); const auto share = [&](double q) { return 100 * times[std::size_t(q * 7999)] / (64 / 48000.0); };
+    std::printf("      absolutely everything on: %.1f %%; 64-sample blocks: median %.0f %%, 99 %% under %.0f %%, 99.9 %% under %.0f %%, slowest %.0f %% of the deadline\n", 100 * total / (8000 * 64 / 48000.0), share(0.5), share(0.99), share(0.999), share(1));
     CHECK(tail < 2 * live, "tail %g s, live %g s", tail, live);
 }
 
@@ -637,12 +710,19 @@ static void soakAll(int minutes) {
 }
 
 // Networks in which every line feeds every line.
-static void soakNetwork(int minutes) {
-    for (int kind = 0; kind < 2; ++kind) {
+static void soakNetwork(int minutes, int firstKind = 0) {
+    for (int kind = firstKind; kind < 3; ++kind) {
         AudioEngine e; bare(e); auto& p = e.parameters(); openAll(p); std::mt19937 g(9); std::uniform_real_distribution<float> u(-120, 120);
         const float ms[8] = {211, 307, 401, 503, 613, 709, 811, 919};
         for (int i = 0; i < kNumLines; ++i) p.set(i, LineParam::Delay, ms[i]);
-        if (kind == 0) { house(p, 1); for (int i = 0; i < kNumLines; ++i) p.set(i, LineParam::Feedback, 75); }
+        if (kind == 2) { house(p, 1.3f); // each line with its own Phase 4 character. The modules use up some energy: at 110 % this network slowly fades
+            for (int i = 0; i < kNumLines; ++i) p.set(i, LineParam::Feedback, 97.5f);
+            // Sound settles in the lines that lose least, often as two lines of opposite polarity. At the
+            // same pan position they cancel and a full network sounds empty. The default pans differ.
+            for (int i = 0; i < kNumLines; ++i) p.set(i, LineParam::Pan, kParameterInfo[std::size_t(lineParam(i, L::Pan))].def);
+            p.set(0, L::Resonator, 40); p.set(1, L::Grain, 80); p.set(1, L::GrainReverse, 30); p.set(2, L::Spectral, 80); p.set(2, L::SpectralSmear, 60); p.set(3, L::Time, 80); p.set(3, L::TimeSpeed, -60);
+            p.set(4, L::Diffusion, 80); p.set(4, L::Swirl, 20); p.set(5, L::Saturation, 40); p.set(5, L::SaturationType, 3); p.set(6, L::FilterType, 4); p.set(6, L::FilterFreq, 220); p.set(6, L::Resonance, 40); p.set(7, L::Spectral, 60); p.set(7, L::SpectralWarp, 5); p.set(Param::Reverb, 40); }
+        else if (kind == 0) { house(p, 1); for (int i = 0; i < kNumLines; ++i) p.set(i, LineParam::Feedback, 75); }
         else for (int a = 0; a < kNumLines; ++a) for (int b = 0; b < kNumLines; ++b) p.set(sendParam(a, b), u(g));
         Buf in = noise(48000, kind == 0 ? 0.05f : 0.2f, 50), l(48000), r(48000); double lo = 1e9, hi = -1e9, peak = 0, first = 0, last = 0; long bad = 0;
         for (int s = 0; s < minutes * 60; ++s) {
@@ -651,12 +731,16 @@ static void soakNetwork(int minutes) {
             for (float v : l) { bad += !std::isfinite(v); peak = std::max(peak, std::abs(double(v))); }
             const double v = db(rms(l.data(), 48000)); if (s >= 60) { if (s < 120) first += v / 60; if (s >= minutes * 60 - 60) last += v / 60; lo = std::min(lo, v); hi = std::max(hi, v); }
         }
-        std::printf("    %s %d min: minute average %.2f -> %.2f dB RMS (seconds %.2f to %.2f), peak %.2f dBFS\n", kind == 0 ? "lossless 8 x 8 network, 100 %   " : "random 8 x 8 network, +/-120 %  ", minutes, first, last, lo, hi, db(peak));
-        CHECK(bad == 0, "%ld", bad); CHECK(std::abs(last - first) < (kind == 0 ? 0.3 : 3.0), "drift %.2f dB", last - first);
+        std::printf("    %s %d min: minute average %.2f -> %.2f dB RMS (seconds %.2f to %.2f), peak %.2f dBFS\n", kind == 0 ? "lossless 8 x 8 network, 100 %   " : (kind == 1 ? "random 8 x 8 network, +/-120 %  " : "all Phase 4 modules, 130 %      "), minutes, first, last, lo, hi, db(peak));
+        CHECK(bad == 0, "%ld", bad); CHECK(last > -35 && last < -6, "average %.1f dB", last);
+        // In the module network sound keeps moving between lines of different loudness, so only its
+        // presence and its bounds are fixed, not its level.
+        if (kind < 2) CHECK(std::abs(last - first) < (kind == 0 ? 0.3 : 3.0), "drift %.2f dB", last - first);
     }
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--soak-modules") soakNetwork(std::atoi(argv[2]), 2); else
     if (argc == 3 && std::string(argv[1]) == "--soak") { soak(std::atoi(argv[2])); soakAll(std::atoi(argv[2])); soakNetwork(std::atoi(argv[2])); }
     else {
         const struct { const char* name; void (*fn)(); } tests[] = {
@@ -676,6 +760,8 @@ int main(int argc, char** argv) {
             {"matrix: buffer sizes, live rewiring", testMatrixBlocksAndClicks}, {"joining and separating loud loops", testRegroupLoud},
             {"filter types", testFilterTypes}, {"distortion types and oversampling", testDistortionTypes}, {"oversampling keeps loop time and treble", testOversamplingKeepsTime},
             {"resonator models", testResonator},
+            {"time processor", testTime}, {"grains", testGrains}, {"spectral processor", testSpectral}, {"space", testSpace}, {"master section", testMaster},
+            {"new modules never amplify", testNothingAmplifies}, {"all modules: buffer sizes", testAllModulesBlocks},
             {"decaying tail stays cheap", testDenormals}};
         const std::string only_ = argc == 3 && std::string(argv[1]) == "--only" ? argv[2] : "";
         for (const auto& t : tests) { if (std::string(t.name).find(only_) == std::string::npos) continue; const int before = gFailures; std::printf("%s\n", t.name); t.fn(); std::printf("  %s\n", gFailures == before ? "ok" : "FAILED"); }

@@ -59,6 +59,7 @@ private:
     static constexpr std::size_t kStages = 4;
     double sampleRate_ = 48000.0, phase_ = 0.0;
     Smoother diffusion_, swirl_, distance_, movement_, moveHz_;
+    Smoother entry_; // fades sound into the empty diffuser when it is switched on
     std::array<std::array<GlidingDelay, kStages>, 2> stages_;
     double turnFor_ = 0.0, turnC_ = 1.0, turnS_ = 0.0, airFor_ = 0.0, airK_ = 1.0;
     OnePole airL_, airR_;

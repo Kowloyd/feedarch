@@ -22,9 +22,10 @@ constexpr double kWholeSampleMs = 20.0;
 constexpr double kNearest = kChunk + 2;
 } // namespace
 
-void FeedbackLine::prepare(double sampleRate) {
+void FeedbackLine::prepare(double sampleRate, int index) {
     sampleRate_ = sampleRate;
-    const auto longest = static_cast<std::size_t>(std::ceil((kMaxDelaySeconds + kModSeconds + kPitchSeconds + 2.0 * kAlignSeconds) * sampleRate));
+    const auto longest = static_cast<std::size_t>(std::ceil((kMaxDelaySeconds + kModSeconds + kPitchSeconds + 2.0 * kAlignSeconds + TimeProcessor::kMaxLagSeconds) * sampleRate));
+    farthest_ = static_cast<double>(longest) - 4.0;
     bufferL_.prepare(longest);
     bufferR_.prepare(longest);
     fadeLength_ = std::max(1, static_cast<int>(std::lround(kFadeSeconds * sampleRate)));
@@ -38,6 +39,10 @@ void FeedbackLine::prepare(double sampleRate) {
     filter_.prepare(sampleRate);
     saturation_.prepare(sampleRate);
     resonator_.prepare(sampleRate);
+    time_.prepare(sampleRate, index / 8.0);
+    grains_.prepare(sampleRate, static_cast<std::uint32_t>(100 + index));
+    spectral_.prepare(sampleRate, static_cast<std::uint32_t>(200 + index), index / 8.0);
+    space_.prepare(sampleRate);
     reset();
 }
 
@@ -47,12 +52,17 @@ void FeedbackLine::reset() noexcept {
     filter_.reset();
     saturation_.reset();
     resonator_.reset();
+    time_.reset();
+    grains_.reset();
+    spectral_.reset();
+    space_.reset();
     dcL_.reset();
     dcR_.reset();
     energy_ = 0;
     window_ = 1;
     delay_ = nextDelay_ = wantedDelay_;
     latency_ = nextLatency_ = wantedLatency_;
+    spectralLatency_ = nextSpectral_ = wantedSpectral_;
     fadeLeft_ = 0;
     modPhase_ = shiftPhase_ = headOffset_[0] = headOffset_[1] = 0.0;
     cleared_ = bufferL_.size();
@@ -62,6 +72,10 @@ double FeedbackLine::delaySamplesFor(double ms) const noexcept {
     double d = std::min(ms * 0.001, kMaxDelaySeconds) * sampleRate_;
     if (ms >= kWholeSampleMs) d = std::round(d);
     return std::max(d, kNearest);
+}
+
+double FeedbackLine::shortened(double delay, int latency) noexcept {
+    return latency == 0 ? delay : std::max(kNearest, delay - latency);
 }
 
 void FeedbackLine::chooseOversampling(const LineSettings& s, bool jump) noexcept {
@@ -124,6 +138,15 @@ void FeedbackLine::apply(const LineSettings& s, bool snap) noexcept {
     filter_.setType(s.filterType, jump);
     saturation_.setType(s.saturationType, jump);
     resonator_.apply(s.resonator, jump);
+    time_.apply(s.time, jump);
+    grains_.apply(s.grain, jump);
+    space_.apply(s.space, jump);
+    // Keep the old settings while the spectral path fades out.
+    if (s.spectral.amount > 0.0 || jump) spectral_.apply(s.spectral, jump || spectralLatency_ == 0);
+    wantedSpectral_ = s.spectral.amount > 0.0 ? spectral_.latency() : 0;
+    if (starting) spectral_.reset(); // nothing from before the line was switched off
+    if (jump) spectralLatency_ = nextSpectral_ = wantedSpectral_;
+    if (spectralLatency_ == 0 && nextSpectral_ == 0 && wantedSpectral_ == 0) spectralFill_ = 0;
 }
 
 void FeedbackLine::idle(int n) noexcept {
@@ -133,35 +156,12 @@ void FeedbackLine::idle(int n) noexcept {
     cleared_ = bufferR_.clearSome(cleared_, count);
 }
 
-// Called when a read head restarts and is silent. Picks the starting point, within one search
-// range, where its audio best matches the other head, so that the two do not cancel or detune.
+// Called when a head of the pitch shifter restarts and is silent.
 void FeedbackLine::alignHead(int head, double phase, double otherPhase, int ahead) noexcept {
     const double start = std::max(readDelay() - 0.5 * pitchWindow_, kNearest);
     const auto mine = static_cast<std::ptrdiff_t>(start + pitchWindow_ * phase) - ahead;
     const auto other = static_cast<std::ptrdiff_t>(start + pitchWindow_ * otherPhase + headOffset_[1 - head]) - ahead;
-    const auto mono = [this](std::ptrdiff_t back) { return bufferL_.at(back) + bufferR_.at(back); };
-    const auto match = [&](int offset) {
-        double cross = 0.0, power = 1e-12;
-        for (int k = 0; k < alignRange_; k += alignStep_) {
-            const double a = mono(mine + offset + k);
-            cross += a * mono(other + k);
-            power += a * a;
-        }
-        return cross / std::sqrt(power);
-    };
-    int best = 0;
-    double bestMatch = 1e-9;
-    const auto consider = [&](int offset) {
-        const double m = match(offset);
-        if (m > bestMatch) {
-            bestMatch = m;
-            best = offset;
-        }
-    };
-    for (int o = 0; o < alignRange_; o += alignStep_) consider(o);
-    const int coarse = best;
-    for (int o = std::max(0, coarse - alignStep_ + 1); o < std::min(alignRange_, coarse + alignStep_); ++o) consider(o);
-    headOffset_[head] = best;
+    headOffset_[head] = alignHeads({bufferL_, bufferR_, kNearest, farthest_}, mine, other, alignRange_, alignStep_);
 }
 
 double FeedbackLine::tap(const DelayBuffer& b, double delay, double lfo, int ahead) const noexcept {
@@ -185,9 +185,18 @@ double FeedbackLine::tap(const DelayBuffer& b, double delay, double lfo, int ahe
 void FeedbackLine::read(Stereo* loop, int n) noexcept {
     for (int i = 0; i < n; ++i) {
         // Delay changes crossfade between two read positions: no click and no pitch sweep.
-        if (fadeLeft_ == 0 && (wantedDelay_ != delay_ || wantedLatency_ != latency_)) {
+        // Switched on while running, the spectral path first fills up unheard. Fading in an empty
+        // path would let the sound break in abruptly in the middle of the fade.
+        int spectralGoal = wantedSpectral_;
+        if (spectralGoal > 0 && spectralLatency_ == 0 && nextSpectral_ == 0) {
+            if (spectralFill_ == 0) spectral_.reset();
+            if (spectralFill_ <= 2 * spectralGoal) ++spectralFill_;
+            if (spectralFill_ <= 2 * wantedSpectral_) spectralGoal = 0;
+        }
+        if (fadeLeft_ == 0 && (wantedDelay_ != delay_ || wantedLatency_ != latency_ || spectralGoal != spectralLatency_)) {
             nextDelay_ = wantedDelay_;
             nextLatency_ = wantedLatency_;
+            nextSpectral_ = spectralGoal;
             fadeLeft_ = fadeLength_;
         }
         modAmount_ = modDepth_.next() * kModSeconds * sampleRate_;
@@ -221,24 +230,33 @@ void FeedbackLine::read(Stereo* loop, int n) noexcept {
         const double freeze = freeze_.value();
         const auto whole = [](double d) { return std::floor(d); };
         Stereo y{tap(bufferL_, readDelay(), lfoL, i), tap(bufferR_, readDelay(), lfoR, i)};
-        double oversampled = latency_ > 0 ? 1.0 : 0.0;
+        double oversampled = latency_ > 0 ? 1.0 : 0.0, spectral = spectralLatency_ > 0 ? 1.0 : 0.0;
         Stereo raw{};
         if (freeze > 0.0 || !freeze_.settledAt(0.0)) raw = {bufferL_.read(whole(delay_), i), bufferR_.read(whole(delay_), i)};
         if (fadeLeft_ > 0) {
             const double t = 1.0 - static_cast<double>(--fadeLeft_) / fadeLength_;
-            const double next = nextDelay_ - nextLatency_;
+            const double next = shortened(nextDelay_, nextLatency_ + nextSpectral_);
             y.l += t * (tap(bufferL_, next, lfoL, i) - y.l);
             y.r += t * (tap(bufferR_, next, lfoR, i) - y.r);
             oversampled += t * ((nextLatency_ > 0 ? 1.0 : 0.0) - oversampled);
+            spectral += t * ((nextSpectral_ > 0 ? 1.0 : 0.0) - spectral);
             raw.l += t * (bufferL_.read(whole(nextDelay_), i) - raw.l);
             raw.r += t * (bufferR_.read(whole(nextDelay_), i) - raw.r);
             if (fadeLeft_ == 0) {
                 delay_ = nextDelay_;
                 latency_ = nextLatency_;
+                spectralLatency_ = nextSpectral_;
             }
         }
         frozen_[i] = raw;
         oversampled_[i] = oversampled;
+        spectralIn_[i] = spectral;
+        if (time_.active() || grains_.active()) {
+            const History h{bufferL_, bufferR_, kNearest, farthest_};
+            const double loopDelay = fadeLeft_ > 0 ? shortened(nextDelay_, nextLatency_ + nextSpectral_) : readDelay();
+            if (time_.active()) y = time_.process(y, h, loopDelay, i);
+            if (grains_.active()) y = grains_.process(y, h, loopDelay, i);
+        }
 
         if (shiftBlend_ != dcForBlend_) {
             dcForBlend_ = shiftBlend_;
@@ -284,7 +302,12 @@ void FeedbackLine::store(Stereo input, Stereo feedback, int i) noexcept {
     const double in = input_.next(), drive = drive_.next(), freeze = freeze_.next();
     Stereo x{input.l * in + feedback.l, input.r * in + feedback.r};
     if (resonator_.active()) x = resonator_.process({input.l * in, input.r * in}, feedback);
+    x = space_.inLoop(x);
     x = saturation_.process(x, drive, oversampled_[i]);
+    if (spectralIn_[i] > 0.0 || spectralFill_ > 0) {
+        const Stereo s = spectral_.process(x);
+        x = {x.l + spectralIn_[i] * (s.l - x.l), x.r + spectralIn_[i] * (s.r - x.r)};
+    }
     const double l = dcL_.highpass(x.l, dcK_[i]);
     const double r = dcR_.highpass(x.r, dcK_[i]);
     Stereo out{SafetyCurve::apply(l), SafetyCurve::apply(r)};
@@ -306,8 +329,9 @@ void FeedbackLine::addOutput(const Stereo* input, const Stereo* loop, Stereo* mi
         const double level = output_.next() * power_.next();
         double l = wet * loop[i].l + dry * input[i].l, r = wet * loop[i].r + dry * input[i].r;
         const double side = 0.5 * (l - r) * widen;
-        l = (l + side) * std::min(1.0, 1.0 - pan);
-        r = (r - side) * std::min(1.0, 1.0 + pan);
+        const Stereo placed = space_.atOutput({l + side, r - side});
+        l = placed.l * std::min(1.0, 1.0 - pan);
+        r = placed.r * std::min(1.0, 1.0 + pan);
         mix[i].l += level * l;
         mix[i].r += level * r;
     }
@@ -317,6 +341,9 @@ void FeedbackLine::addOutput(const Stereo* input, const Stereo* loop, Stereo* mi
         filter_.reset();
         saturation_.reset();
         resonator_.reset();
+        time_.reset();
+        grains_.reset();
+        space_.reset();
         dcL_.reset();
         dcR_.reset();
         energy_ = 0;

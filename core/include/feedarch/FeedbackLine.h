@@ -1,8 +1,11 @@
 #pragma once
 #include "feedarch/FeedbackMatrix.h"
 #include "feedarch/FilterProcessor.h"
+#include "feedarch/ReadHeads.h"
 #include "feedarch/ResonanceProcessor.h"
 #include "feedarch/SaturationProcessor.h"
+#include "feedarch/SpaceProcessor.h"
+#include "feedarch/SpectralProcessor.h"
 
 namespace feedarch {
 
@@ -17,6 +20,10 @@ struct LineSettings {
     SaturationType saturationType = SaturationType::Soft;
     int oversampling = 1;                             // 1, 2, 4 or 8
     ResonanceProcessor::Settings resonator;
+    GranularProcessor::Settings grain;
+    TimeProcessor::Settings time;
+    SpectralProcessor::Settings spectral;
+    SpaceProcessor::Settings space;
     double modDepth = 0.0, modHz = 0.3;               // depth 0-1
     double width = 1.0, pan = 0.0, mix = 1.0;         // width 0-2, pan -1 to 1, mix 0-1
     double outputGain = 1.0;                          // already 0 when muted or not soloed
@@ -25,8 +32,11 @@ struct LineSettings {
 // One stereo feedback line. The caller owns the routing. For every chunk it calls read() on all
 // lines, mixes the loop signals through the matrix, calls store() for each sample, then addOutput().
 //
-//   delay (modulated) -> pitch -> filter = loop signal -> [matrix] -> governor -> resonator
-//   -> saturation -> DC block -> safety curve -> delay
+//   delay (modulated) -> pitch -> time -> grains -> filter = loop signal -> [matrix] -> governor
+//   -> resonator -> diffusion, swirl -> saturation -> spectral -> DC block -> safety curve -> delay
+//
+// Time and grains read the stored audio directly, so at 100 % they replace the pitch shifter;
+// grains follow the pitch controls themselves.
 class FeedbackLine {
 public:
     static constexpr double kMaxDelaySeconds = 5.0;
@@ -34,7 +44,8 @@ public:
     static constexpr double kPitchSeconds = 0.06;  // window of the pitch shifter
     static constexpr double kAlignSeconds = 0.015; // search range that keeps the shifter in phase
 
-    void prepare(double sampleRate);
+    // `index` 0-7 gives each line its own random sequence and its own turn for heavy work.
+    void prepare(double sampleRate, int index);
     void reset() noexcept;
     void apply(const LineSettings& s, bool snap) noexcept;
 
@@ -56,7 +67,8 @@ public:
 private:
     double delaySamplesFor(double ms) const noexcept;
     void alignHead(int head, double phase, double otherPhase, int ahead) noexcept;
-    double readDelay() const noexcept { return delay_ - latency_; }
+    static double shortened(double delay, int latency) noexcept;
+    double readDelay() const noexcept { return shortened(delay_, latency_ + spectralLatency_); }
     void chooseOversampling(const LineSettings& s, bool jump) noexcept;
     double tap(const DelayBuffer& b, double delay, double lfo, int ahead) const noexcept;
     static std::int64_t energyOf(double l, double r) noexcept;
@@ -66,10 +78,12 @@ private:
     DelayBuffer bufferL_, bufferR_;
     double delay_ = 64.0, nextDelay_ = 64.0, wantedDelay_ = 64.0;
     int fadeLength_ = 1, fadeLeft_ = 0;
-    // Oversampling delays the signal. The read position moves forward by the same amount, in the
+    // Oversampling and spectral processing delay the signal. The read position moves forward by the same amount, in the
     // same crossfade as a delay change, so the loop keeps its length.
     int latency_ = 0, nextLatency_ = 0, wantedLatency_ = 0;
-    double oversampled_[kChunk] = {};
+    int spectralLatency_ = 0, nextSpectral_ = 0, wantedSpectral_ = 0;
+    int spectralFill_ = 0; // samples fed to the spectral path before it is faded in
+    double oversampled_[kChunk] = {}, spectralIn_[kChunk] = {};
 
     Smoother power_, input_, semitones_, pitchBlend_, filterHz_, resonance_, drive_;
     Smoother modDepth_, modHz_, width_, pan_, wet_, dry_, output_, freeze_;
@@ -81,6 +95,11 @@ private:
     FilterProcessor filter_;
     SaturationProcessor saturation_;
     ResonanceProcessor resonator_;
+    TimeProcessor time_;
+    GranularProcessor grains_;
+    SpectralProcessor spectral_;
+    SpaceProcessor space_;
+    double farthest_ = 64.0;
     OnePole dcL_, dcR_;
     double dcK_[kChunk] = {}, loopDcK_ = 0.0, dcForBlend_ = -1.0;
     Stereo frozen_[kChunk]; // untouched loop content, recirculated while frozen

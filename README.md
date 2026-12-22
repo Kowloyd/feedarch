@@ -1,6 +1,6 @@
 # FEEDARCH
 
-Experimental feedback processor. Version 0.4.0 contains **Phases 1 to 3 and the first half of Phase 4**: the
+Experimental feedback processor. Version 0.5.0 contains **Phases 1 to 4**: the
 framework-independent DSP core with eight stereo feedback lines and the 8 x 8 matrix. There is no
 plugin or GUI yet.
 
@@ -43,6 +43,14 @@ Run `feedarch_render` without arguments to list the parameters.
   `oversampling`: 0 off, 1 = 2x, 2 = 4x (default), 3 = 8x at 44.1 and 48 kHz; higher sample rates use less. Not used for bit reduction, nor in loops
   so short that the oversampling filter would change their pitch.
 - Resonator (`lineN.resonator`, `.model`, `.tune`, `.decay`): 0 string, 1 bell, 2 metal, 3 glass.
+- Time (`lineN.time`, `.speed`, `.segment`): stretches the loop, stands still or plays it backwards
+  without changing pitch.
+- Grains (`lineN.grain`, `.size`, `.density`, `.spray`, `.reverse`, `.scatter`): up to 16 at once.
+- Spectral (`lineN.spectral`, `.smear`, `.shift`, `.warp`, `.freeze`): 43 ms frames.
+- Space (`lineN.space.*`): lossless diffusion and stereo swirl in the loop; distance and movement at
+  the output.
+- Master section: filter, saturation, one-knob compressor, width, movement and reverb
+  (`master.*`, `reverb*`). It works on the lines only; the dry signal stays untouched.
 - The matrix: `line2.from5=60` sends line 5 into line 2. All 64 connections work, -120 to 120 %;
   a line's connection to itself is its feedback control. Sends are taken before width, pan, output
   level and mute, so a muted line still feeds the others.
@@ -56,6 +64,16 @@ Run `feedarch_render` without arguments to list the parameters.
 
 ## Known limits
 
+- With spectral processing on, a line cannot loop faster than about 43 ms.
+- At 100 %, time and grains replace the pitch shifter. Grains follow the pitch controls themselves;
+  time does not.
+- Spectral shift moves in steps of 23 Hz. Time stretching suits tones better than drums.
+- Low-pass filters in a dense network leave only bass in the end. A high-pass on some lines helps.
+- Two lines that swap sound with opposite polarity cancel if they share one pan position. If a full
+  network sounds empty, spread the lines with pan.
+- Master saturation is not oversampled.
+- Everything on in all eight lines takes about half of one core here; blocks of 64 samples can then
+  miss their deadline. Use 128 or more for such settings.
 - `loopGain()` is an upper bound. With mixed polarities a network can fade out even when it shows
   more than 100 %.
 - The safety curve is not oversampled, so extreme overloads can alias.

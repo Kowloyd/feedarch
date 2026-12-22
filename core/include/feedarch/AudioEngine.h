@@ -1,5 +1,6 @@
 #pragma once
 #include "feedarch/FeedbackLine.h"
+#include "feedarch/MasterProcessor.h"
 #include "feedarch/Parameters.h"
 
 namespace feedarch {
@@ -35,6 +36,7 @@ private:
     std::array<FeedbackLine, kNumLines> lines_;
     FeedbackMatrix matrix_;
     std::atomic<float> loopGain_{0.0f}, governorGain_{1.0f};
+    MasterProcessor master_;
     LookaheadLimiter limiter_;
     Smoother inputGain_, dryGain_, wetGain_, outputGain_;
     OnePole inputDcL_, inputDcR_;

@@ -10,7 +10,8 @@ namespace feedarch {
 //
 // The frames form a tight frame: changing coefficients without raising their energy can never
 // raise the energy of the sound. Smearing averages, moving partials only relocates energy, so no
-// setting makes a loop grow.
+// setting makes a loop grow. Smearing also scrambles phases, which cancels part of the sound;
+// restoreEnergy() gives back what was lost, measured, and never more.
 class SpectralProcessor {
 public:
     struct Settings {
@@ -42,6 +43,7 @@ private:
     void transform(bool inverse) noexcept;
     void frame() noexcept;
     void shape(Channel& c, bool freezeStarts) noexcept;
+    void restoreEnergy(double frameEnergy) noexcept;
 
     Settings s_;
     Smoother amount_;
@@ -50,11 +52,14 @@ private:
     bool frozen_ = false;
     std::vector<double> window_;
     std::vector<Stereo> input_, output_;
-    std::vector<Complex> work_, twiddle_, scatter_;
+    std::vector<double> re_, im_, turnRe_, turnIm_; // transform buffers and its rotations, stage by stage
+    std::vector<Complex> scatter_;
     std::vector<std::size_t> reversed_;
     Channel l_, r_;
     Random random_;
     std::uint32_t seed_ = 1;
+    double heard_ = 0.0, pending_[4] = {}, intended_ = 0.0, produced_ = 0.0;
+    double makeup_ = 1.0, makeupTarget_ = 1.0, makeupK_ = 0.0;
 };
 
 } // namespace feedarch

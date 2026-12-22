@@ -11,13 +11,18 @@ namespace feedarch {
 inline constexpr int kNumLines = 8;
 
 // Parameters of the whole plugin. The line parameters follow them in the same index space.
-enum class Param : std::size_t { InputLevel, OutputLevel, Mix, Oversampling, FirstLine };
+enum class Param : std::size_t { InputLevel, OutputLevel, Mix, Oversampling,
+    MasterFilterType, MasterFilter, MasterResonance, MasterSaturation, MasterCompressor, MasterWidth,
+    MasterMovement, MasterMoveRate, Reverb, ReverbSize, ReverbDecay, ReverbDamping, FirstLine };
 
 // Parameters that each of the eight lines has.
 enum class LineParam : std::size_t {
     Enabled, InputLevel, Delay, Feedback, Pitch, FinePitch, FilterFreq, Resonance, Saturation,
     ModDepth, ModRate, Width, Pan, Mix, OutputLevel, Mute, Solo, Freeze,
-    FilterType, SaturationType, Resonator, ResonatorModel, ResonatorTune, ResonatorDecay, Count
+    FilterType, SaturationType, Resonator, ResonatorModel, ResonatorTune, ResonatorDecay,
+    Grain, GrainSize, GrainDensity, GrainSpray, GrainReverse, GrainScatter, Time, TimeSpeed, TimeSegment,
+    Spectral, SpectralSmear, SpectralShift, SpectralWarp, SpectralFreeze,
+    Diffusion, SpaceSize, Swirl, Distance, Movement, MoveRate, Count
 };
 
 inline constexpr std::size_t kNumLineParams = static_cast<std::size_t>(LineParam::Count);
@@ -53,6 +58,18 @@ constexpr std::array<ParameterInfo, kNumParams> makeParameterInfo() {
     a[1] = {0x0002, 0, "output.level", "dB", -60.0f, 12.0f, 0.0f};
     a[2] = {0x0003, 0, "output.mix", "%", 0.0f, 100.0f, 50.0f};
     a[3] = {0x0004, 0, "oversampling", "choice", 0, 3, 2}; // for distortion: off, 2x, 4x, 8x
+    a[4] = {0x0010, 0, "master.filter.type", "choice", 0, 5, 0}; // see FilterType
+    a[5] = {0x0011, 0, "master.filter", "Hz", 20, 20000, 20000};
+    a[6] = {0x0012, 0, "master.resonance", "%", 0, 100, 0};
+    a[7] = {0x0013, 0, "master.saturation", "%", 0, 100, 0};
+    a[8] = {0x0014, 0, "master.compressor", "%", 0, 100, 0};
+    a[9] = {0x0015, 0, "master.width", "%", 0, 200, 100};
+    a[10] = {0x0016, 0, "master.movement", "%", 0, 100, 0};
+    a[11] = {0x0017, 0, "master.movement.rate", "Hz", 0.01f, 10, 0.1f};
+    a[12] = {0x0018, 0, "reverb", "%", 0, 100, 0};
+    a[13] = {0x0019, 0, "reverb.size", "%", 30, 200, 100};
+    a[14] = {0x001A, 0, "reverb.decay", "s", 0.2f, 60, 3};
+    a[15] = {0x001B, 0, "reverb.damping", "Hz", 500, 20000, 7000};
 
     // Starting points that already differ in time, colour and position. The full identities
     // (resonator, spectral, granular ...) need the modules of Phase 4.
@@ -91,6 +108,26 @@ constexpr std::array<ParameterInfo, kNumParams> makeParameterInfo() {
         add(0x16, "resonator.model", "choice", 0, 3, 0); // see ResonatorModel
         add(0x17, "resonator.tune", "Hz", 30, 4000, 220);
         add(0x18, "resonator.decay", "s", 0.05f, 30, 2);
+        add(0x19, "grain", "%", 0, 100, 0);
+        add(0x1A, "grain.size", "ms", 10, 500, 90);
+        add(0x1B, "grain.density", "per s", 1, 100, 20);
+        add(0x1C, "grain.spray", "ms", 0, 1000, 100);
+        add(0x1D, "grain.reverse", "%", 0, 100, 0);
+        add(0x1E, "grain.scatter", "semitones", 0, 12, 0);
+        add(0x1F, "time", "%", 0, 100, 0);
+        add(0x20, "time.speed", "%", -100, 100, 50); // 100 = normal, 0 = stand still, -100 = backwards
+        add(0x21, "time.segment", "ms", 40, 1000, 200);
+        add(0x22, "spectral", "%", 0, 100, 0);
+        add(0x23, "spectral.smear", "%", 0, 100, 0);
+        add(0x24, "spectral.shift", "Hz", -2000, 2000, 0);
+        add(0x25, "spectral.warp", "%", -100, 100, 0);
+        add(0x26, "spectral.freeze", "switch", 0, 1, 0);
+        add(0x27, "space.diffusion", "%", 0, 100, 0);
+        add(0x28, "space.size", "%", 10, 200, 100);
+        add(0x29, "space.swirl", "%", -100, 100, 0);
+        add(0x2A, "space.distance", "%", 0, 100, 0);
+        add(0x2B, "space.movement", "%", 0, 100, 0);
+        add(0x2C, "space.movement.rate", "Hz", 0.01f, 10, 0.2f);
     }
     // Key "line2.from5": what line 2 receives from line 5. Negative values invert the polarity.
     constexpr const char* from[kNumLines] = {"from1", "from2", "from3", "from4", "from5", "from6", "from7", "from8"};
