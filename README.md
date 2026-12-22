@@ -1,6 +1,6 @@
 # FEEDARCH
 
-Experimental feedback processor. Version 0.5.0 contains **Phases 1 to 4**: the
+Experimental feedback processor. Version 0.6.0 contains **Phases 1 to 5**: the
 framework-independent DSP core with eight stereo feedback lines and the 8 x 8 matrix. There is no
 plugin or GUI yet.
 
@@ -17,6 +17,7 @@ The thread build is slow; `feedarch_tests --only thread` runs just the test that
 
 ## Listen
 
+    build/feedarch_evolve evolve.wav    # LFOs, a timeline and autonomous evolution
     build/feedarch_render --pluck out.wav --tail 30 line1.delay=730 line1.feedback=100
     build/feedarch_render my.wav out.wav --tail 60 line1.feedback=115 line1.filter=6000 line2.enabled=1 line2.pitch=12
 
@@ -51,6 +52,16 @@ Run `feedarch_render` without arguments to list the parameters.
   the output.
 - Master section: filter, saturation, one-knob compressor, width, movement and reverb
   (`master.*`, `reverb*`). It works on the lines only; the dry signal stays untouched.
+- Modulation: four LFOs (six shapes, free or in time with the host), two envelope followers and
+  sixteen connections. `modN.target` takes the permanent ID of any sound parameter.
+- Evolution (`evolution.*`): moves about 230 parameters around your settings and never beyond the
+  range allowed for each. `ControlProgram::ranges` changes the selection and the ranges.
+- Sound Sculptor (`sculptor.*`): growth, decay, oscillation or chaos over a chosen time.
+- Timeline: up to 16 stages with curves, moving up to 64 parameters. Set it through
+  `setControlProgram()`; see `tools/evolve.cpp` for an example.
+- `regeneration`: makes up for what the loops lose, so a sound can go on without end.
+- Everything random comes from `seed` and restarts with the host's transport. If the plugin is
+  silent when playback starts, a bounce is identical to playback.
 - The matrix: `line2.from5=60` sends line 5 into line 2. All 64 connections work, -120 to 120 %;
   a line's connection to itself is its feedback control. Sends are taken before width, pan, output
   level and mute, so a muted line still feeds the others.
@@ -64,6 +75,10 @@ Run `feedarch_render` without arguments to list the parameters.
 
 ## Known limits
 
+- Movement is calculated about every 1.3 ms and smoothed over 20 to 50 ms, so LFOs above roughly
+  10 Hz lose depth.
+- Delay times are not part of the default evolution. They can be modulated, but change by crossfade.
+- In standalone use without a transport, movement starts when it is switched on.
 - With spectral processing on, a line cannot loop faster than about 43 ms.
 - At 100 %, time and grains replace the pitch shifter. Grains follow the pitch controls themselves;
   time does not.

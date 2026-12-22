@@ -49,6 +49,10 @@ public:
     void reset() noexcept;
     void apply(const LineSettings& s, bool snap) noexcept;
 
+    // Starts all waves and random sequences from the beginning, if the line is silent. In a
+    // sounding line that would click, and the result could not repeat anyway. Returns whether it did.
+    bool restartMovement() noexcept;
+
     // False while the line is switched off and silent. Call idle() instead of the others.
     bool active() const noexcept { return running_; }
     void idle(int n) noexcept;

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(FEEDARCH VERSION 0.5.0 LANGUAGES CXX)
+project(FEEDARCH VERSION 0.6.0 LANGUAGES CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
@@ -12,7 +12,8 @@ set(FEEDARCH_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thr
 # The core links nothing but the C++ standard library. Keep it that way.
 add_library(feedarch_core STATIC core/src/FeedbackLine.cpp core/src/FeedbackMatrix.cpp
             core/src/FilterProcessor.cpp core/src/SaturationProcessor.cpp core/src/ResonanceProcessor.cpp
-            core/src/ReadHeads.cpp core/src/SpectralProcessor.cpp core/src/SpaceProcessor.cpp core/src/MasterProcessor.cpp core/src/AudioEngine.cpp)
+            core/src/ReadHeads.cpp core/src/SpectralProcessor.cpp core/src/SpaceProcessor.cpp core/src/MasterProcessor.cpp
+            core/src/ModulationEngine.cpp core/src/SoundSculptor.cpp core/src/EvolutionEngine.cpp core/src/ControlEngine.cpp core/src/AudioEngine.cpp)
 add_library(feedarch::core ALIAS feedarch_core)
 target_include_directories(feedarch_core PUBLIC core/include)
 target_compile_features(feedarch_core PUBLIC cxx_std_20)
@@ -34,6 +35,8 @@ if(FEEDARCH_BUILD_TOOLS)
   target_link_libraries(feedarch_render PRIVATE feedarch::core)
   add_executable(feedarch_demo tools/demo.cpp)
   target_link_libraries(feedarch_demo PRIVATE feedarch::core)
+  add_executable(feedarch_evolve tools/evolve.cpp)
+  target_link_libraries(feedarch_evolve PRIVATE feedarch::core)
 endif()
 
 if(FEEDARCH_BUILD_TESTS)

@@ -149,6 +149,17 @@ void FeedbackLine::apply(const LineSettings& s, bool snap) noexcept {
     if (spectralLatency_ == 0 && nextSpectral_ == 0 && wantedSpectral_ == 0) spectralFill_ = 0;
 }
 
+bool FeedbackLine::restartMovement() noexcept {
+    const LoopEnergy e = loopEnergy();
+    if (e.energy > 1e-9 * e.length) return false; // about -90 dBFS
+    modPhase_ = shiftPhase_ = headOffset_[0] = headOffset_[1] = 0.0;
+    time_.reset();
+    grains_.reset();
+    spectral_.reset();
+    space_.reset();
+    return true;
+}
+
 void FeedbackLine::idle(int n) noexcept {
     if (cleared_ == bufferL_.size()) return;
     const std::size_t count = kClearPerSample * static_cast<std::size_t>(n);

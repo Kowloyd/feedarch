@@ -12,6 +12,7 @@ constexpr auto at(int i) noexcept { return static_cast<std::size_t>(i); }
 void FeedbackMatrix::prepare(double sampleRate) noexcept {
     for (auto& row : send_) for (auto& s : row) s.prepare(sampleRate, 0.02);
     for (auto* g : {&now_, &before_}) for (auto& s : g->gain) s.prepare(sampleRate, 0.02);
+    regeneration_.prepare(sampleRate, 0.05);
     fadeLength_ = std::max(1, static_cast<int>(std::lround(0.05 * sampleRate)));
     fadeLeft_ = 0;
     regroup_ = true;
@@ -139,7 +140,7 @@ void FeedbackMatrix::evaluate(Grouping& g, const std::array<LoopEnergy, kNumLine
         const double smoothed = g.gain[at(k)].next();
         const double exponent = g.law[at(k)].exponentFor(std::has_single_bit(m) ? std::abs(self_[k][i]) : smoothed);
         hold[at(k)] = 1.0;
-        if (exponent == 0.0) continue;
+        if (exponent == 0.0 && regenerate_ <= 0.0) continue;
         double energy = 0.0, length = 0.0;
         for (int j = k; j < kNumLines; ++j)
             if (m & bit(j)) {
@@ -148,10 +149,18 @@ void FeedbackMatrix::evaluate(Grouping& g, const std::array<LoopEnergy, kNumLine
             }
         const double power = 0.5 * energy / length;
         if (power > limit) hold[at(k)] = std::pow(power / limit, exponent);
+        constexpr double wanted = kRegenerationRms * kRegenerationRms, silence = kSilenceRms * kSilenceRms;
+        if (regenerate_ > 0.0 && power < wanted && power > silence) {
+            // Eases out towards silence, so that noise is never pulled up from nothing.
+            const double present = std::min(1.0, 0.1 * (power / silence - 1.0));
+            const double boost = std::min(kMostBoost, std::pow(wanted / power, 0.5 * regenerate_));
+            hold[at(k)] = 1.0 + present * (boost - 1.0);
+        }
     }
 }
 
 void FeedbackMatrix::govern(const std::array<LoopEnergy, kNumLines>& e, int i, std::array<double, kNumLines>& hold) noexcept {
+    regenerate_ = regeneration_.next();
     evaluate(now_, e, i, hold);
     if (fadeLeft_ == 0) return;
     std::array<double, kNumLines> old;

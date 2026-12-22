@@ -1,4 +1,5 @@
 #pragma once
+#include "feedarch/ControlEngine.h"
 #include "feedarch/FeedbackLine.h"
 #include "feedarch/MasterProcessor.h"
 #include "feedarch/Parameters.h"
@@ -21,6 +22,17 @@ public:
     void process(const float* const* in, int numIn, float* const* out, int numOut, int numSamples) noexcept;
 
     ParameterStore& parameters() noexcept { return params_; }
+
+    // Which parameters may evolve and how the timeline runs. One non-audio thread at a time.
+    void setControlProgram(const ControlProgram& p) { programs_.post(p); }
+
+    // Song position and tempo. Call on the audio thread before process(). Movement restarts
+    // whenever the host starts playing or jumps, so every playback and bounce runs the same.
+    void setTransport(const Transport& t) noexcept { transport_ = t; }
+
+    // The value that sounds now, after timeline, evolution and modulation. Any thread.
+    float soundingValue(Param p) const noexcept { return sounding_[static_cast<std::size_t>(p)].load(std::memory_order_relaxed); }
+
     // For the GUI's stability display; safe to read from any thread.
     // loopGain: upper bound of the network's loop gain, 1 = 100 %. Above 1 it can sustain itself.
     // governorGain: how far the governor is holding feedback back, 1 = not at all.
@@ -30,9 +42,27 @@ public:
     int latencySamples() const noexcept { return limiter_.latency(); }
 
 private:
-    void readParameters(bool snap) noexcept;
+    void applyParameters(bool snap) noexcept;
+    void applyLine(int line, bool snap) noexcept;
+    void applyMatrix(bool snap) noexcept;
+    void applyMaster(bool snap) noexcept;
+    void applyChanges(const ParameterValues& before) noexcept;
+    void followTransport(int numSamples) noexcept;
+    void controlStep() noexcept;
+    double value(Param p) const noexcept { return static_cast<double>(value_[static_cast<std::size_t>(p)]); }
+    double value(int line, LineParam p) const noexcept { return value(lineParam(line, p)); }
 
     ParameterStore params_;
+    ParameterValues base_{}, value_{}, previous_{}; // as set by the user, as it sounds, one step earlier
+    std::array<std::atomic<float>, kNumParams> sounding_{};
+    ControlEngine control_;
+    Mailbox<ControlProgram> programs_;
+    Transport transport_;
+    bool moving_ = false, wasPlaying_ = false;
+    double songPosition_ = 0.0;
+    int untilStep_ = 0, refresh_ = 0;
+    double inputPeak_ = 0.0, outputPeak_ = 0.0;
+    int quietFor_ = 0; // samples since the lines were last audible
     std::array<FeedbackLine, kNumLines> lines_;
     FeedbackMatrix matrix_;
     std::atomic<float> loopGain_{0.0f}, governorGain_{1.0f};
@@ -40,7 +70,7 @@ private:
     LookaheadLimiter limiter_;
     Smoother inputGain_, dryGain_, wetGain_, outputGain_;
     OnePole inputDcL_, inputDcR_;
-    double inputDcK_ = 0.0;
+    double inputDcK_ = 0.0, sampleRate_ = 48000.0;
     bool ready_ = false, snapNext_ = true;
 };
 

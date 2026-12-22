@@ -25,11 +25,18 @@ class FeedbackMatrix {
 public:
     static constexpr double kTargetRms = 0.25;  // -12 dBFS
     static constexpr double kFullGain = 1.2;    // up to here a loop settles at gain x target
+    static constexpr double kRegenerationRms = 0.16; // regeneration lifts a loop towards -16 dBFS
+    static constexpr double kMostBoost = 4.0;        // by at most 12 dB per pass
+    static constexpr double kSilenceRms = 2e-4;      // below about -74 dBFS a sound may end
 
     void prepare(double sampleRate) noexcept;
 
     // `recirculating` has bit i set when line i is on and not frozen. Call once per block.
     void apply(const MatrixGains& gains, unsigned recirculating, bool snap) noexcept;
+
+    // 0-1. Lets the governor also raise the feedback of a group whose stored energy falls too low,
+    // so that a sound can go on without end although filters, grains or fades keep taking from it.
+    void setRegeneration(double amount, bool snap) noexcept { snap ? regeneration_.snap(amount) : regeneration_.setTarget(amount); }
 
     // back[to][i] = sum over from of gain x loop[from][i]
     void mix(const Stereo (*loop)[kChunk], unsigned running, Stereo (*back)[kChunk], int n) noexcept;
@@ -69,6 +76,8 @@ private:
     Grouping now_, before_;
     int fadeLength_ = 1, fadeLeft_ = 0;
     double worstGain_ = 0.0;
+    Smoother regeneration_;
+    double regenerate_ = 0.0; // at the current sample
 };
 
 } // namespace feedarch

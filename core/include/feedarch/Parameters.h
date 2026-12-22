@@ -13,7 +13,7 @@ inline constexpr int kNumLines = 8;
 // Parameters of the whole plugin. The line parameters follow them in the same index space.
 enum class Param : std::size_t { InputLevel, OutputLevel, Mix, Oversampling,
     MasterFilterType, MasterFilter, MasterResonance, MasterSaturation, MasterCompressor, MasterWidth,
-    MasterMovement, MasterMoveRate, Reverb, ReverbSize, ReverbDecay, ReverbDamping, FirstLine };
+    MasterMovement, MasterMoveRate, Reverb, ReverbSize, ReverbDecay, ReverbDamping, Regeneration, FirstLine };
 
 // Parameters that each of the eight lines has.
 enum class LineParam : std::size_t {
@@ -28,7 +28,29 @@ enum class LineParam : std::size_t {
 inline constexpr std::size_t kNumLineParams = static_cast<std::size_t>(LineParam::Count);
 inline constexpr std::size_t kNumGlobalParams = static_cast<std::size_t>(Param::FirstLine);
 inline constexpr std::size_t kNumSends = kNumLines * (kNumLines - 1);
-inline constexpr std::size_t kNumParams = kNumGlobalParams + kNumLines * kNumLineParams + kNumSends;
+// Everything that shapes sound. The parameters behind these control movement and cannot
+// themselves be modulated or evolved.
+inline constexpr std::size_t kNumSoundParams = kNumGlobalParams + kNumLines * kNumLineParams + kNumSends;
+
+enum class ControlParam : std::size_t {
+    Seed, Evolution, EvolutionSpeed, Complexity, Randomness, MutationDepth, Stability, Growth, Decay, EvolutionAmount,
+    SculptorMode, SculptorTime, SculptorIntensity, Timeline, TimelineLoop, Count
+};
+enum class LfoParam : std::size_t { Shape, Rate, Sync, Division, Count };
+enum class FollowerParam : std::size_t { Source, Attack, Release, Gain, Count };
+enum class SlotParam : std::size_t { Source, Target, Amount, Count };
+inline constexpr int kNumLfos = 4, kNumFollowers = 2, kNumSlots = 16;
+
+namespace detail {
+template <typename E> constexpr std::size_t count() noexcept { return static_cast<std::size_t>(E::Count); }
+inline constexpr std::size_t kLfoStart = kNumSoundParams + count<ControlParam>();
+inline constexpr std::size_t kFollowerStart = kLfoStart + kNumLfos * count<LfoParam>();
+inline constexpr std::size_t kSlotStart = kFollowerStart + kNumFollowers * count<FollowerParam>();
+template <typename E> constexpr auto numbered(std::size_t start, int i, E p) noexcept {
+    return start + static_cast<std::size_t>(i) * count<E>() + static_cast<std::size_t>(p);
+}
+} // namespace detail
+inline constexpr std::size_t kNumParams = detail::kSlotStart + kNumSlots * detail::count<SlotParam>();
 
 // `line` counts from 0.
 constexpr Param lineParam(int line, LineParam p) noexcept {
@@ -43,12 +65,18 @@ constexpr Param sendParam(int from, int to) noexcept {
     return static_cast<Param>(kNumGlobalParams + kNumLines * kNumLineParams + static_cast<std::size_t>(to * (kNumLines - 1) + column));
 }
 
+constexpr Param controlParam(ControlParam p) noexcept { return static_cast<Param>(kNumSoundParams + static_cast<std::size_t>(p)); }
+constexpr Param lfoParam(int i, LfoParam p) noexcept { return static_cast<Param>(detail::numbered(detail::kLfoStart, i, p)); }
+constexpr Param followerParam(int i, FollowerParam p) noexcept { return static_cast<Param>(detail::numbered(detail::kFollowerStart, i, p)); }
+constexpr Param slotParam(int i, SlotParam p) noexcept { return static_cast<Param>(detail::numbered(detail::kSlotStart, i, p)); }
+
 struct ParameterInfo {
     std::uint32_t id;  // Permanent: used by presets and host automation. Never reuse.
     int line;          // 0 = whole plugin, 1-8 = feedback line
     const char* name;  // Permanent: see parameterKey().
     const char* unit;  // "switch" = off below 0.5, on from 0.5; "choice" = whole numbers
     float min, max, def;
+    int number = 0;    // replaces the # in the name
 };
 
 namespace detail {
@@ -70,6 +98,7 @@ constexpr std::array<ParameterInfo, kNumParams> makeParameterInfo() {
     a[13] = {0x0019, 0, "reverb.size", "%", 30, 200, 100};
     a[14] = {0x001A, 0, "reverb.decay", "s", 0.2f, 60, 3};
     a[15] = {0x001B, 0, "reverb.damping", "Hz", 500, 20000, 7000};
+    a[16] = {0x001C, 0, "regeneration", "%", 0, 100, 0}; // makes up for what the loops lose
 
     // Starting points that already differ in time, colour and position. The full identities
     // (resonator, spectral, granular ...) need the modules of Phase 4.
@@ -134,6 +163,46 @@ constexpr std::array<ParameterInfo, kNumParams> makeParameterInfo() {
     for (int to = 1; to <= kNumLines; ++to)
         for (int f = 1; f <= kNumLines; ++f)
             if (to != f) a[i++] = {(static_cast<std::uint32_t>(to) << 8) + 0x40 + static_cast<std::uint32_t>(f), to, from[f - 1], "%", -120, 120, 0};
+
+    const auto add = [&](std::uint32_t id, const char* name, const char* unit, float lo, float hi, float def, int number = 0) {
+        a[i++] = {id, 0, name, unit, lo, hi, def, number};
+    };
+    // Same order as ControlParam.
+    add(0x40, "seed", "choice", 0, 9999, 1);
+    add(0x41, "evolution", "switch", 0, 1, 0); // off = manual, on = autonomous
+    add(0x42, "evolution.speed", "%", 0, 100, 40);
+    add(0x43, "evolution.complexity", "%", 0, 100, 50);
+    add(0x44, "evolution.randomness", "%", 0, 100, 60);
+    add(0x45, "evolution.depth", "%", 0, 100, 50);
+    add(0x46, "evolution.stability", "%", 0, 100, 20);
+    add(0x47, "evolution.growth", "%", 0, 100, 0);
+    add(0x48, "evolution.decay", "%", 0, 100, 0);
+    add(0x49, "evolution.amount", "%", 0, 100, 100);
+    add(0x4A, "sculptor.mode", "choice", 0, 4, 0); // see SculptorMode
+    add(0x4B, "sculptor.time", "s", 1, 600, 60);
+    add(0x4C, "sculptor.intensity", "%", 0, 100, 70);
+    add(0x4D, "timeline", "switch", 0, 1, 0);
+    add(0x4E, "timeline.loop", "switch", 0, 1, 0);
+    for (int n = 1; n <= kNumLfos; ++n) {
+        const auto base = 0x58u + 8u * static_cast<std::uint32_t>(n);
+        add(base + 0, "lfo#.shape", "choice", 0, 5, 0, n); // see LfoShape
+        add(base + 1, "lfo#.rate", "Hz", 0.005f, 30, 0.5f, n);
+        add(base + 2, "lfo#.sync", "switch", 0, 1, 0, n);
+        add(base + 3, "lfo#.division", "choice", 0, 9, 4, n); // see kDivisionBeats
+    }
+    for (int n = 1; n <= kNumFollowers; ++n) {
+        const auto base = 0x8Cu + 4u * static_cast<std::uint32_t>(n);
+        add(base + 0, "follower#.source", "choice", 0, 1, static_cast<float>(n - 1), n); // 0 input, 1 output
+        add(base + 1, "follower#.attack", "ms", 1, 1000, 10, n);
+        add(base + 2, "follower#.release", "ms", 5, 5000, 300, n);
+        add(base + 3, "follower#.gain", "dB", -24, 36, 6, n);
+    }
+    for (int n = 1; n <= kNumSlots; ++n) {
+        const auto base = 0x9Cu + 4u * static_cast<std::uint32_t>(n);
+        add(base + 0, "mod#.source", "choice", 0, 6, 0, n); // see ModSource
+        add(base + 1, "mod#.target", "id", 0, 4095, 0, n);  // ParameterInfo::id of a sound parameter
+        add(base + 2, "mod#.amount", "%", -100, 100, 0, n);
+    }
     return a;
 }
 } // namespace detail
@@ -142,6 +211,11 @@ inline constexpr std::array<ParameterInfo, kNumParams> kParameterInfo = detail::
 
 // Text key for presets, such as "line3.delay". Allocates: not for the audio thread.
 inline std::string parameterKey(const ParameterInfo& i) {
+    if (i.number > 0) {
+        std::string s = i.name;
+        s.replace(s.find('#'), 1, std::to_string(i.number));
+        return s;
+    }
     return i.line == 0 ? std::string(i.name) : "line" + std::to_string(i.line) + "." + i.name;
 }
 

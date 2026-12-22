@@ -623,6 +623,95 @@ static void testAllModulesBlocks() {
     const Buf x = noise(44100, 0.3f, 75); Out ref; { AudioEngine e; build(e); run(e, x, x, ref, 44100); } for (int b : {1, 47, 512}) { AudioEngine e; build(e); Out o; run(e, x, x, o, b); CHECK(o.l == ref.l && o.r == ref.r, "block %d changed the sound", b); }
 }
 
+// ---- Phase 5: movement ----------------------------------------------------------------------
+static float idOf(Param p) { return float(kParameterInfo[std::size_t(p)].id); }
+static void connect(ParameterStore& p, int slot, ModSource source, Param target, float amount) { p.set(slotParam(slot, SlotParam::Source), float(int(source))); p.set(slotParam(slot, SlotParam::Target), idOf(target)); p.set(slotParam(slot, SlotParam::Amount), amount); }
+// Runs `seconds` in 10 ms blocks and records the sounding value of some parameters after each block.
+static std::vector<std::vector<float>> trace(AudioEngine& e, double seconds, const std::vector<Param>& ps, float level = 0.0f, Transport* t = nullptr) {
+    std::vector<std::vector<float>> v(ps.size()); Buf x(480, level), a(480), b(480); const float* in[] = {x.data(), x.data()}; float* out[] = {a.data(), b.data()};
+    for (int k = 0; k < int(seconds * 100); ++k) { if (t) { e.setTransport(*t); if (t->playing) { t->seconds += 0.01; t->beats += 0.01 * t->bpm / 60; } } e.process(in, 2, out, 2, 480); for (std::size_t i = 0; i < ps.size(); ++i) v[i].push_back(e.soundingValue(ps[i])); } return v; }
+static const Param kPan = lineParam(0, L::Pan), kReso = lineParam(0, L::Resonance);
+static int crossings(const std::vector<float>& v, float at) { int n = 0; for (std::size_t i = 1; i < v.size(); ++i) n += v[i - 1] < at && v[i] >= at; return n; }
+
+static void testLfos() {
+    for (int shape = 0; shape < int(LfoShape::Count); ++shape) { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(lfoParam(1, LfoParam::Shape), float(shape)); p.set(lfoParam(1, LfoParam::Rate), 2); connect(p, 5, ModSource::Lfo2, kPan, 50);
+        const auto v = trace(e, 20, {kPan, kReso}); const auto [lo, hi] = std::minmax_element(v[0].begin(), v[0].end()); // 50 % = a quarter of the range each way
+        CHECK(*lo >= -50.01f && *hi <= 50.01f && *hi - *lo > 60, "shape %d: %g to %g", shape, double(*lo), double(*hi)); if (shape < 4) CHECK(std::abs(crossings(v[0], 0) - 40) <= 1, "shape %d: %d cycles in 20 s, expected 40", shape, crossings(v[0], 0)); CHECK(v[1].front() == 0 && v[1].back() == 0, "untouched parameter moved"); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(lfoParam(0, LfoParam::Sync), 1); p.set(lfoParam(0, LfoParam::Division), 2); connect(p, 0, ModSource::Lfo1, kPan, 100); Transport t{true, 0, 0, 90}; const auto v = trace(e, 32, {kPan}, 0, &t); // 1 bar at 90 bpm = 2.667 s
+      CHECK(std::abs(crossings(v[0], 0) - 12) <= 1, "synchronised: %d bars in 32 s, expected 12", crossings(v[0], 0)); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); connect(p, 0, ModSource::Follower1, kReso, 100); p.set(followerParam(0, FollowerParam::Gain), 0); const auto loud = trace(e, 1, {kReso}, 0.8f), quiet = trace(e, 3, {kReso}, 0.0f); CHECK(std::abs(loud[0].back() - 40) < 1 && quiet[0].back() < 1, "follower %g then %g", double(loud[0].back()), double(quiet[0].back())); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); connect(p, 0, ModSource::Lfo1, kFilter, 100); p.set(kFilter, 1000); const auto v = trace(e, 10, {kFilter}); const auto [lo, hi] = std::minmax_element(v[0].begin(), v[0].end()); CHECK(*lo >= 20 && *hi <= 20000 && *lo < 40 && *hi > 15000, "filter %g to %g", double(*lo), double(*hi)); } // octaves, not hertz
+}
+
+static void testEvolution() {
+    std::vector<Param> all; for (std::size_t i = 0; i < kNumSoundParams; ++i) all.push_back(Param(i)); const auto ranges = defaultEvolutionRanges();
+    const auto run_ = [&](std::initializer_list<std::pair<ControlParam, float>> sets, double seconds = 60) { AudioEngine e; e.prepare(48000); auto& p = e.parameters(); p.set(controlParam(ControlParam::Evolution), 1); p.set(controlParam(ControlParam::EvolutionSpeed), 70); for (auto [k, v] : sets) p.set(controlParam(k), v); return trace(e, seconds, all); };
+    const auto summary = [&](const std::vector<std::vector<float>>& v) { int moved = 0; double way = 0; for (std::size_t i = 0; i < all.size(); ++i) { const auto& info = kParameterInfo[i]; const auto [lo, hi] = std::minmax_element(v[i].begin(), v[i].end()); const double span = toNormal(info, *hi) - toNormal(info, *lo);
+            const float eps = 1e-3f * (info.max - info.min); if (ranges[i].allowed) CHECK(*lo >= std::min(ranges[i].lowest, info.def) - eps && *hi <= std::max(ranges[i].highest, info.def) + eps, "%s left its range: %g to %g", parameterKey(info).c_str(), double(*lo), double(*hi)); else CHECK(*lo == *hi, "%s must not evolve", parameterKey(info).c_str());
+            moved += span > 0.01; way += span; } return std::pair{moved, way}; };
+    const auto few = summary(run_({{ControlParam::Complexity, 10}, {ControlParam::MutationDepth, 100}})), many = summary(run_({{ControlParam::Complexity, 100}, {ControlParam::MutationDepth, 100}})), shallow = summary(run_({{ControlParam::Complexity, 100}, {ControlParam::MutationDepth, 20}})), calm = summary(run_({{ControlParam::Complexity, 100}, {ControlParam::MutationDepth, 100}, {ControlParam::Stability, 100}})), off = summary(run_({{ControlParam::Evolution, 0}}));
+    CHECK(few.first < many.first / 3 && few.first > 5, "complexity %d / %d", few.first, many.first); CHECK(shallow.second < 0.35 * many.second, "depth"); CHECK(calm.second < 0.6 * many.second, "stability %g of %g", calm.second, many.second); CHECK(off.first == 0, "manual mode moves %d parameters", off.first);
+    std::printf("    parameters moving in a minute: %d at 10 %% complexity, %d at 100 %%\n", few.first, many.first);
+    { AudioEngine e; e.prepare(48000); auto& p = e.parameters(); p.set(controlParam(ControlParam::Evolution), 1); p.set(controlParam(ControlParam::EvolutionSpeed), 90); p.set(controlParam(ControlParam::MutationDepth), 100); p.set(controlParam(ControlParam::Complexity), 100); ControlProgram c; for (auto& r : c.ranges) r.allowed = false; c.ranges[std::size_t(kFilter)] = {true, 500, 900}; p.set(kFilter, 700); e.setControlProgram(c); const auto v = trace(e, 60, {kFilter, kPan}); const auto [lo, hi] = std::minmax_element(v[0].begin(), v[0].end()); CHECK(*lo >= 499.9f && *hi <= 900.1f && *hi - *lo > 150 && v[1].front() == v[1].back(), "own range %g to %g", double(*lo), double(*hi)); }
+}
+
+static void testSculptor() {
+    const Param density = lineParam(0, L::GrainDensity), distance = lineParam(0, L::Distance);
+    const auto go = [&](SculptorMode m, int seed = 1) { AudioEngine e; e.prepare(48000); auto& p = e.parameters(); p.set(controlParam(ControlParam::SculptorMode), float(int(m))); p.set(controlParam(ControlParam::SculptorTime), 20); p.set(controlParam(ControlParam::SculptorIntensity), 100); p.set(controlParam(ControlParam::Seed), float(seed)); p.set(distance, 25); return trace(e, 60, {density, distance}); };
+    const auto up = go(SculptorMode::Growth), down = go(SculptorMode::Decay), wave = go(SculptorMode::Oscillation), wild = go(SculptorMode::Chaotic), other = go(SculptorMode::Chaotic, 2);
+    CHECK(up[0].back() > 59 && up[1].back() < 1, "growth: density %g, distance %g", double(up[0].back()), double(up[1].back())); CHECK(down[0].back() < 5.1 && down[1].back() > 49, "decay"); for (std::size_t i = 1; i < up[0].size(); ++i) CHECK(up[0][i] >= up[0][i - 1], "growth must not turn back");
+    CHECK(std::abs(crossings(wave[0], 20) - 3) <= 1, "oscillation: %d periods in 60 s, expected 3", crossings(wave[0], 20)); const auto [lo, hi] = std::minmax_element(wild[0].begin(), wild[0].end()); CHECK(*lo >= 5 && *hi <= 60 && *hi - *lo > 15, "chaos %g to %g", double(*lo), double(*hi)); CHECK(wild[0] != other[0], "chaos ignores the seed");
+}
+
+static void testTimeline() {
+    using T = TimelineStage; const std::vector<T> stages = {{10, CurveShape::Linear, 0, {{kPan, 0}}}, {10, CurveShape::Linear, 0, {{kPan, 100}, {kReso, 50}}}, {10, CurveShape::Hold, 0, {{kPan, -50}}}, {10, CurveShape::Smooth, 0, {{kReso, 0}}}};
+    AudioEngine e; plain(e); auto& p = e.parameters(); p.set(kPan, 40); p.set(controlParam(ControlParam::Timeline), 1); ControlProgram c; CHECK(c.timeline.build(stages), "build"); e.setControlProgram(c); const auto v = trace(e, 45, {kPan, kReso}); const auto at = [&](int k, double s) { return double(v[std::size_t(k)][std::size_t(s * 100) - 1]); };
+    CHECK(std::abs(at(0, 5) - 20) < 0.3 && std::abs(at(0, 10) - 0) < 0.3 && std::abs(at(0, 15) - 50) < 0.3 && std::abs(at(0, 29.9) - 100) < 0.01 && std::abs(at(0, 30.1) + 50) < 0.01, "pan %g %g %g %g %g", at(0, 5), at(0, 10), at(0, 15), at(0, 29.9), at(0, 30.1));
+    CHECK(at(1, 9) == 0 && std::abs(at(1, 15) - 25) < 0.2 && std::abs(at(1, 35) - 25) < 0.2 && std::abs(at(1, 32) - 50 * (1 - 0.104)) < 0.2 && at(1, 44) == 0, "resonance %g %g %g %g", at(1, 9), at(1, 15), at(1, 35), at(1, 32));
+    { Transport t{true, 100, 0, 120}; AudioEngine f; plain(f); f.parameters().set(kPan, 40); f.parameters().set(controlParam(ControlParam::Timeline), 1); ControlProgram d; d.timeline.build(stages, 95); f.setControlProgram(d); const auto w = trace(f, 1, {kPan}, 0, &t); CHECK(std::abs(w[0][0] - 20) < 0.5, "timeline ignores the song position: %g", double(w[0][0])); }
+    TimelineTracks bad; CHECK(!bad.build(std::vector<T>(17, T{1, CurveShape::Linear, 0, {}})) && !bad.build(std::vector<T>{{0, CurveShape::Linear, 0, {}}}) && !bad.build(std::vector<T>{{1, CurveShape::Linear, 0, {{controlParam(ControlParam::Seed), 1}}}}) && !bad.build(std::vector<T>{{1, CurveShape::Linear, 0, {{kPan, 1}, {kPan, 2}}}}) && bad.count == 0, "bad timelines accepted");
+}
+
+static void everythingMoves(ParameterStore& p, int seed) {
+    p.set(Param::Mix, 90); p.set(controlParam(ControlParam::Seed), float(seed)); p.set(controlParam(ControlParam::Evolution), 1); p.set(controlParam(ControlParam::EvolutionSpeed), 80); p.set(controlParam(ControlParam::Complexity), 100); p.set(controlParam(ControlParam::MutationDepth), 90); p.set(controlParam(ControlParam::SculptorMode), 4); p.set(controlParam(ControlParam::SculptorTime), 20);
+    for (int i = 0; i < kNumLines; ++i) p.set(i, L::Enabled, 1); p.set(lfoParam(0, LfoParam::Shape), 4); p.set(lfoParam(0, LfoParam::Rate), 5); connect(p, 0, ModSource::Lfo1, lineParam(2, L::Pitch), 60); connect(p, 1, ModSource::Follower2, lineParam(1, L::FilterFreq), -80); connect(p, 2, ModSource::Lfo2, lineParam(3, L::Freeze), 100); }
+static void testRepeatable() {
+    const Buf x = noise(48000 * 6, 0.2f, 80); Out a, b, c, d;
+    { AudioEngine e; e.prepare(48000); everythingMoves(e.parameters(), 7); run(e, x, x, a, 512); e.reset(); run(e, x, x, b, 512); CHECK(a.l == b.l && a.r == b.r, "a second render differs"); }
+    { AudioEngine e; e.prepare(48000); everythingMoves(e.parameters(), 7); run(e, x, x, c, 77); CHECK(a.l == c.l, "buffer size changes the movement"); }
+    { AudioEngine e; e.prepare(48000); everythingMoves(e.parameters(), 8); run(e, x, x, d, 512); CHECK(bestMatch(a.l, 144000, d.l, 144000, 96000) < 0.9, "another seed sounds the same"); }
+    // Playback in a session that has been open for a while, against a fresh bounce from the same position.
+    const auto play = [&](bool used) { AudioEngine e; e.prepare(48000); auto& p = e.parameters(); everythingMoves(p, 7); for (int i = 0; i < kNumLines; ++i) { p.set(i, L::Feedback, 45); p.set(i, L::Grain, 30); } ControlProgram c2; for (std::size_t i = 0; i < kNumSoundParams; ++i) if (std::string(kParameterInfo[i].name) == "feedback" || std::string(kParameterInfo[i].name).starts_with("from")) c2.ranges[i].allowed = false; e.setControlProgram(c2); p.set(slotParam(2, SlotParam::Amount), 0);
+        Out o; if (used) { run(e, x, x, o); const Buf quiet(48000 * 40, 0.0f); run(e, quiet, quiet, o); } Buf l(x.size()), r(x.size()); for (std::size_t s = 0; s < x.size(); s += 480) { e.setTransport({true, 30 + double(s) / 48000, 60 + 2 * double(s) / 48000, 120}); const float* in[] = {&x[s], &x[s]}; float* out[] = {&l[s], &r[s]}; e.process(in, 2, out, 2, 480); } return l; };
+    const Buf fresh = play(false), used = play(true); double diff = 0; for (std::size_t i = 0; i < fresh.size(); ++i) diff = std::max(diff, std::abs(double(fresh[i]) - used[i])); std::printf("    bounce against playback in a used session: largest difference %.0f dBFS\n", db(diff)); CHECK(diff < 1e-3, "%g", diff);
+}
+
+static void testRegeneration() {
+    const Buf hit = noise(48000, 0.1f, 95), silent(48000 * 60, 0.0f); Out o;
+    for (float fb : {40.0f, 70.0f, 100.0f}) { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(kDelay, 300); p.set(kFeedback, fb); p.set(Param::Regeneration, 100); run(e, hit, hit, o); run(e, silent, silent, o); const double a = db(rms(&o.l[48000 * 5], 96000)), b = db(rms(&o.l[48000 * 57], 96000));
+        // At 40 % each pass loses 8 dB; the loop settles where the boost makes up for exactly that.
+        const double want = fb < 99 ? db(0.16 * fb / 100) : a; CHECK(std::abs(b - want) < 0.3 && std::abs(b - a) < 0.3, "%g %%: %.1f dB, a minute later %.1f, expected %.1f", double(fb), a, b, want);
+        p.set(Param::Regeneration, 0); run(e, silent, silent, o); if (fb < 99) CHECK(rms(&o.l[48000 * 50], 48000) < 1e-6, "does not end when switched off"); }
+    { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(kFeedback, 90); p.set(Param::Regeneration, 100); Buf faint = noise(48000, 1e-5f, 96); run(e, faint, faint, o); run(e, silent, silent, o); CHECK(rms(o.l.data(), o.l.size()) < 1e-4, "noise pulled up from nothing"); }
+}
+
+static void testMovementClicks() {
+    // A square LFO throws one control back and forth while a pure tone plays.
+    const Buf x = sine(48000 * 4, 200, 0.2); const double tone = 0.2 * std::pow(2 * std::numbers::pi * 200 / 48000, 2); double worst = 0; std::string which;
+    for (const L k : {L::Delay, L::FilterFreq, L::Resonance, L::Width, L::Pan, L::Mix, L::OutputLevel, L::Mute, L::Diffusion, L::Distance, L::Resonator, L::Feedback, L::Freeze}) { AudioEngine e; plain(e); auto& p = e.parameters(); p.set(kDelay, 200); p.set(kFilter, 2000); p.set(lfoParam(0, LfoParam::Shape), 3); p.set(lfoParam(0, LfoParam::Rate), 3); connect(p, 0, ModSource::Lfo1, lineParam(0, k), k == L::Mute || k == L::Freeze ? 100.0f : 40.0f); Out o; run(e, x, x, o, 480);
+        double d2 = 0, top = 1e-9; for (std::size_t i = 48000; i < o.l.size(); ++i) { d2 = std::max(d2, std::abs(double(o.l[i]) - 2.0 * o.l[i - 1] + o.l[i - 2])); top = std::max(top, std::abs(double(o.l[i]))); } d2 /= tone * std::max(1.0, top / 0.2); CHECK(d2 < 8, "%s: %.1f x the pure tone", kParameterInfo[std::size_t(lineParam(0, k))].name, d2); if (d2 > worst) { worst = d2; which = kParameterInfo[std::size_t(lineParam(0, k))].name; } }
+    std::printf("    roughest: %s, %.2f x the pure tone\n", which.c_str(), worst);
+}
+
+static void testControlSafety() {
+    AudioEngine e; e.prepare(48000); everythingMoves(e.parameters(), 3); ControlProgram c; c.timeline.build(std::vector<TimelineStage>{{2, CurveShape::Smooth, 0.5, {{kPan, 50}}}}); const Buf x = noise(512, 0.5f, 81); Buf a(512), b(512); const float* in[] = {x.data(), x.data()}; float* out[] = {a.data(), b.data()};
+    long allocations = 0; for (int i = 0; i < 400; ++i) { if (i % 20 == 0) e.setControlProgram(c); gAllocations = 0; gCounting = true; e.setTransport({true, i * 512 / 48000.0, 0, 120}); e.process(in, 2, out, 2, 512); gCounting = false; allocations += gAllocations; } CHECK(allocations == 0, "%ld allocations", allocations);
+    // A line switched on while everything moves must start.
+    e.parameters().set(6, L::Enabled, 0); Out o; const Buf n = noise(48000, 0.3f, 82); run(e, n, n, o); e.parameters().set(6, L::Enabled, 1); for (int i = 0; i < kNumLines; ++i) e.parameters().set(i, L::Solo, i == 6); run(e, n, n, o); run(e, n, n, o); CHECK(rms(&o.l[24000], 24000) > 1e-3, "line does not start");
+    // Complete programs arrive whole: every timeline here has all targets equal.
+    static Mailbox<std::array<int, 4096>> mail; std::atomic<bool> stop{false}; std::thread writer([&] { std::array<int, 4096> v; for (int k = 1; !stop; ++k) { v.fill(k); mail.post(v); } }); long torn = 0, got = 0; int last = 0; while (got < 2000) if (const auto* m = mail.take()) { ++got; for (int k : *m) torn += k != (*m)[0]; torn += (*m)[0] < last; last = (*m)[0]; } stop = true; writer.join(); CHECK(torn == 0, "%ld torn values", torn);
+}
+
 static double secondsFor(AudioEngine& e, const Buf& x, int blocks) {
     Buf a(x.size()), b(x.size()); const float* in[] = {x.data(), x.data()}; float* out[] = {a.data(), b.data()};
     const auto t = std::chrono::steady_clock::now();
@@ -643,6 +732,8 @@ static void testDenormals() {
     full.parameters().set(Param::Oversampling, 2); secondsFor(full, x, 50); std::printf("      4x and eight resonators: %.1f %%\n", 100 * secondsFor(full, x, 1000) / (1000 * 512 / 48000.0));
     for (int i = 0; i < kNumLines; ++i) { auto& p = full.parameters(); p.set(i, LineParam::Grain, 50); p.set(i, LineParam::GrainDensity, 60); p.set(i, LineParam::GrainSize, 200); p.set(i, LineParam::Time, 50); p.set(i, LineParam::Spectral, 50); p.set(i, LineParam::SpectralSmear, 50); p.set(i, LineParam::Diffusion, 50); }
     full.parameters().set(Param::Reverb, 50); full.parameters().set(Param::MasterCompressor, 50); secondsFor(full, x, 300);
+    { static AudioEngine calm, busy; for (auto* q : {&calm, &busy}) { q->prepare(48000); for (int i = 0; i < kNumLines; ++i) q->parameters().set(i, LineParam::Enabled, 1); } secondsFor(calm, x, 100); const double c0 = secondsFor(calm, x, 1000); auto& p = busy.parameters(); p.set(controlParam(ControlParam::Evolution), 1); p.set(controlParam(ControlParam::Complexity), 100); for (int k = 0; k < kNumSlots; ++k) connect(p, k, ModSource::Lfo1, lineParam(k % 8, LineParam::Pan), 1); 
+      ControlProgram pr; for (std::size_t k = 0; k < kNumSoundParams; ++k) if (std::string_view(kParameterInfo[k].name) != "pan" && std::string_view(kParameterInfo[k].name) != "width" && !std::string_view(kParameterInfo[k].name).starts_with("from")) pr.ranges[k].allowed = false; busy.setControlProgram(pr); secondsFor(busy, x, 100); std::printf("      evolution of 72 parameters and 16 modulations add %.1f %%\n", 100 * (secondsFor(busy, x, 1000) - c0) / (1000 * 512 / 48000.0)); }
     std::vector<double> times; times.reserve(8000); double total = 0; Buf oa(64), ob(64); const float* pin[] = {x.data(), x.data()}; float* pout[] = {oa.data(), ob.data()};
     for (int i = 0; i < 8000; ++i) { const auto t = std::chrono::steady_clock::now(); full.process(pin, 2, pout, 2, 64); const double d = std::chrono::duration<double>(std::chrono::steady_clock::now() - t).count(); times.push_back(d); total += d; }
     std::sort(times.begin(), times.end()); const auto share = [&](double q) { return 100 * times[std::size_t(q * 7999)] / (64 / 48000.0); };
@@ -739,9 +830,20 @@ static void soakNetwork(int minutes, int firstKind = 0) {
     }
 }
 
+// Everything moves on its own: evolution, chaos and modulation on eight connected lines.
+static void soakEvolution(int minutes) {
+    AudioEngine e; e.prepare(48000); auto& p = e.parameters(); everythingMoves(p, 5); p.set(slotParam(2, SlotParam::Amount), 0); p.set(Param::Regeneration, 100); for (int i = 0; i < kNumLines; ++i) { p.set(i, L::Feedback, 95); if (i % 2) { p.set(i, L::FilterType, 1); p.set(i, L::FilterFreq, 160); } }
+    Buf in = noise(48000, 0.2f, 90), l(48000), r(48000); double lo = 99, hi = -99, peak = 0, dc = 0; long bad = 0, silent = 0;
+    for (int s = 0; s < minutes * 60; ++s) { if (s == 2) std::fill(in.begin(), in.end(), 0.0f); const float* pi[] = {in.data()}; float* po[] = {l.data(), r.data()}; e.process(pi, 1, po, 2, 48000); double mean = 0; for (float v : l) { bad += !std::isfinite(v); peak = std::max(peak, std::abs(double(v))); mean += v; }
+        if (s < 60) continue; const double v = db(std::hypot(rms(l.data(), 48000), rms(r.data(), 48000)) / std::sqrt(2.0)); lo = std::min(lo, v); hi = std::max(hi, v); silent += v < -60; dc = std::max(dc, std::abs(mean / 48000)); }
+    std::printf("    everything evolving %d min: seconds %.1f to %.1f dB RMS, peak %.2f dBFS, %ld silent seconds, largest 1 s mean %.1e\n", minutes, lo, hi, db(peak), silent, dc);
+    CHECK(bad == 0 && silent == 0, "%ld bad, %ld silent", bad, silent); CHECK(peak <= double(float(AudioEngine::kOutputCeiling)) && dc < 0.02, "peak %g, DC %g", peak, dc);
+}
+
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string(argv[1]) == "--soak-evolution") soakEvolution(std::atoi(argv[2])); else
     if (argc == 3 && std::string(argv[1]) == "--soak-modules") soakNetwork(std::atoi(argv[2]), 2); else
-    if (argc == 3 && std::string(argv[1]) == "--soak") { soak(std::atoi(argv[2])); soakAll(std::atoi(argv[2])); soakNetwork(std::atoi(argv[2])); }
+    if (argc == 3 && std::string(argv[1]) == "--soak") { soak(std::atoi(argv[2])); soakAll(std::atoi(argv[2])); soakNetwork(std::atoi(argv[2])); soakEvolution(std::atoi(argv[2])); }
     else {
         const struct { const char* name; void (*fn)(); } tests[] = {
             {"echo timing and level, all sample rates", testEchoes}, {"dry path is bit-exact", testDryNull},
@@ -762,6 +864,8 @@ int main(int argc, char** argv) {
             {"resonator models", testResonator},
             {"time processor", testTime}, {"grains", testGrains}, {"spectral processor", testSpectral}, {"space", testSpace}, {"master section", testMaster},
             {"new modules never amplify", testNothingAmplifies}, {"all modules: buffer sizes", testAllModulesBlocks},
+            {"LFOs and followers", testLfos}, {"evolution keeps to its limits", testEvolution}, {"sound sculptor", testSculptor}, {"timeline", testTimeline},
+            {"same seed, same sound", testRepeatable}, {"regeneration", testRegeneration}, {"no clicks from modulation", testMovementClicks}, {"control thread safety", testControlSafety},
             {"decaying tail stays cheap", testDenormals}};
         const std::string only_ = argc == 3 && std::string(argv[1]) == "--only" ? argv[2] : "";
         for (const auto& t : tests) { if (std::string(t.name).find(only_) == std::string::npos) continue; const int before = gFailures; std::printf("%s\n", t.name); t.fn(); std::printf("  %s\n", gFailures == before ? "ok" : "FAILED"); }
