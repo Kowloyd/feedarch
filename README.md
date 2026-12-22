@@ -33,7 +33,9 @@ Run `feedarch_render` without arguments to list the parameters.
 |---|---|
 | `core/` | The DSP library. Links only the C++ standard library. |
 | `tests/` | Signal tests, plus 30- and 60-minute feedback sessions |
-| `tools/render.cpp` | Offline WAV renderer |
+| `tools/` | Offline WAV renderer and the programs that made the demos |
+| `docs/ARCHITECTURE.md` | Architecture, decisions, risks, roadmap and measured results of every phase |
+| `demos/` | Listening demos, one per phase |
 
 ## What works
 
