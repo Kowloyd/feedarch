@@ -1,0 +1,312 @@
+#include "feedarch/FeedbackLine.h"
+
+namespace feedarch {
+
+namespace {
+constexpr double kFadeSeconds = 0.05;
+constexpr double kEnergyScale = 274877906944.0; // 2^38: a full 5 s loop at 192 kHz fits in 63 bits
+constexpr int kWindowStepsPerSample = 128;
+constexpr std::size_t kClearPerSample = 64;
+
+// A usual 5 Hz DC blocker would erase low notes from a long hold: it runs once per pass, and an
+// hour is tens of thousands of passes. At 0.1 Hz a 100 Hz tone loses about 4e-6 dB per pass.
+constexpr double kLoopDcHz = 0.1;
+// With pitch shifting, a loop that steps downwards would otherwise pile up inaudible rumble.
+constexpr double kShiftedDcHz = 20.0;
+
+// Above this time the delay is rounded to whole samples, because interpolation would dull the
+// sound a little on every pass. Below it, tuning accuracy matters more.
+constexpr double kWholeSampleMs = 20.0;
+
+// Closest a read position may come to the write position. See kChunk.
+constexpr double kNearest = kChunk + 2;
+} // namespace
+
+void FeedbackLine::prepare(double sampleRate) {
+    sampleRate_ = sampleRate;
+    const auto longest = static_cast<std::size_t>(std::ceil((kMaxDelaySeconds + kModSeconds + kPitchSeconds + 2.0 * kAlignSeconds) * sampleRate));
+    bufferL_.prepare(longest);
+    bufferR_.prepare(longest);
+    fadeLength_ = std::max(1, static_cast<int>(std::lround(kFadeSeconds * sampleRate)));
+    pitchWindow_ = std::round(kPitchSeconds * sampleRate);
+    alignRange_ = static_cast<int>(kAlignSeconds * sampleRate);
+    alignStep_ = std::max(1, static_cast<int>(sampleRate / 12000.0));
+    for (auto* s : {&power_, &input_, &feedback_, &pitchBlend_, &width_, &pan_, &wet_, &dry_, &output_, &freeze_})
+        s->prepare(sampleRate, 0.02);
+    for (auto* s : {&semitones_, &filterHz_, &resonance_, &drive_, &modDepth_, &modHz_}) s->prepare(sampleRate, 0.03);
+    dcForBlend_ = -1.0;
+    filterForHz_ = -1.0;
+    reset();
+}
+
+void FeedbackLine::reset() noexcept {
+    bufferL_.reset();
+    bufferR_.reset();
+    filterL_.reset();
+    filterR_.reset();
+    dcL_.reset();
+    dcR_.reset();
+    energy_ = 0;
+    window_ = 1;
+    delay_ = nextDelay_ = wantedDelay_;
+    fadeLeft_ = 0;
+    modPhase_ = shiftPhase_ = headOffset_[0] = headOffset_[1] = 0.0;
+    cleared_ = bufferL_.size();
+}
+
+double FeedbackLine::delaySamplesFor(double ms) const noexcept {
+    double d = std::min(ms * 0.001, kMaxDelaySeconds) * sampleRate_;
+    if (ms >= kWholeSampleMs) d = std::round(d);
+    return std::max(d, kNearest);
+}
+
+void FeedbackLine::apply(const LineSettings& s, bool snap) noexcept {
+    wantRunning_ = s.enabled;
+    // A line that was off starts from its current settings, not from a ramp.
+    const bool starting = !running_ && s.enabled && cleared_ == bufferL_.size();
+    if (snap) running_ = s.enabled;
+    if (starting) running_ = true;
+    const bool jump = snap || !running_ || starting;
+    const auto to = [jump](Smoother& m, double v) { jump ? m.snap(v) : m.setTarget(v); };
+
+    if (snap || !running_) power_.snap(s.enabled ? 1.0 : 0.0);
+    else { if (starting) power_.snap(0.0); power_.setTarget(s.enabled ? 1.0 : 0.0); }
+    to(input_, s.inputGain);
+    if (starting && !snap) { // fade the input in, or the first thing in the loop is a click
+        input_.snap(0.0);
+        input_.setTarget(s.inputGain);
+    }
+    to(feedback_, s.feedback);
+    to(semitones_, s.semitones);
+    to(pitchBlend_, s.semitones != 0.0 ? 1.0 : 0.0);
+    to(filterHz_, s.filterHz);
+    to(resonance_, s.resonance);
+    to(drive_, 8.0 * s.saturation * s.saturation);
+    to(modDepth_, s.modDepth);
+    to(modHz_, s.modHz);
+    to(width_, s.width - 1.0);
+    to(pan_, s.pan);
+    to(wet_, std::sqrt(s.mix));
+    to(dry_, std::sqrt(1.0 - s.mix));
+    to(output_, s.outputGain);
+    to(freeze_, s.freeze ? 1.0 : 0.0);
+    wantedDelay_ = delaySamplesFor(s.delayMs);
+    if (jump) {
+        delay_ = nextDelay_ = wantedDelay_;
+        fadeLeft_ = 0;
+    }
+}
+
+void FeedbackLine::idle(int n) noexcept {
+    if (cleared_ == bufferL_.size()) return;
+    const std::size_t count = kClearPerSample * static_cast<std::size_t>(n);
+    bufferL_.clearSome(cleared_, count);
+    cleared_ = bufferR_.clearSome(cleared_, count);
+}
+
+// Called when a read head restarts and is silent. Picks the starting point, within one search
+// range, where its audio best matches the other head, so that the two do not cancel or detune.
+void FeedbackLine::alignHead(int head, double phase, double otherPhase, int ahead) noexcept {
+    const double start = std::max(delay_ - 0.5 * pitchWindow_, kNearest);
+    const auto mine = static_cast<std::ptrdiff_t>(start + pitchWindow_ * phase) - ahead;
+    const auto other = static_cast<std::ptrdiff_t>(start + pitchWindow_ * otherPhase + headOffset_[1 - head]) - ahead;
+    const auto mono = [this](std::ptrdiff_t back) { return bufferL_.at(back) + bufferR_.at(back); };
+    const auto match = [&](int offset) {
+        double cross = 0.0, power = 1e-12;
+        for (int k = 0; k < alignRange_; k += alignStep_) {
+            const double a = mono(mine + offset + k);
+            cross += a * mono(other + k);
+            power += a * a;
+        }
+        return cross / std::sqrt(power);
+    };
+    int best = 0;
+    double bestMatch = 1e-9;
+    const auto consider = [&](int offset) {
+        const double m = match(offset);
+        if (m > bestMatch) {
+            bestMatch = m;
+            best = offset;
+        }
+    };
+    for (int o = 0; o < alignRange_; o += alignStep_) consider(o);
+    const int coarse = best;
+    for (int o = std::max(0, coarse - alignStep_ + 1); o < std::min(alignRange_, coarse + alignStep_); ++o) consider(o);
+    headOffset_[head] = best;
+}
+
+double FeedbackLine::tap(const DelayBuffer& b, double delay, double lfo, int ahead) const noexcept {
+    double d = delay;
+    if (modAmount_ > 0.0) d += lfo * std::min(modAmount_, delay - kNearest);
+    double y = b.read(d, ahead);
+    if (shiftBlend_ > 0.0) {
+        // Two read heads drift through a window around the delay time. Each is silent when it
+        // jumps back to the start of the window, and their gains always add up to 1.
+        const double start = std::max(d - 0.5 * pitchWindow_, kNearest);
+        const double p2 = shiftPhase_ < 0.5 ? shiftPhase_ + 0.5 : shiftPhase_ - 0.5;
+        const double s = std::sin(std::numbers::pi * shiftPhase_);
+        const double w = s * s;
+        const double shifted = w * b.read(start + pitchWindow_ * shiftPhase_ + headOffset_[0], ahead)
+                               + (1.0 - w) * b.read(start + pitchWindow_ * p2 + headOffset_[1], ahead);
+        y += shiftBlend_ * (shifted - y);
+    }
+    return y;
+}
+
+void FeedbackLine::read(Stereo* loop, int n) noexcept {
+    for (int i = 0; i < n; ++i) {
+        // Delay changes crossfade between two read positions: no click and no pitch sweep.
+        if (fadeLeft_ == 0 && wantedDelay_ != delay_) {
+            nextDelay_ = wantedDelay_;
+            fadeLeft_ = fadeLength_;
+        }
+        modAmount_ = modDepth_.next() * kModSeconds * sampleRate_;
+        double lfoL = 0.0, lfoR = 0.0;
+        modPhase_ += modHz_.next() / sampleRate_;
+        if (modPhase_ >= 1.0) modPhase_ -= 1.0;
+        if (modAmount_ > 0.0) {
+            lfoL = std::sin(2.0 * std::numbers::pi * modPhase_);
+            lfoR = std::cos(2.0 * std::numbers::pi * modPhase_); // a quarter cycle apart, for width
+        }
+        shiftBlend_ = pitchBlend_.next();
+        const double st = semitones_.next();
+        if (shiftBlend_ > 0.0) {
+            if (st != shiftFor_) {
+                shiftFor_ = st;
+                shiftRatio_ = std::exp2(st / 12.0);
+                shiftStep_ = (1.0 - shiftRatio_) / pitchWindow_;
+            }
+            const double before = shiftPhase_;
+            shiftPhase_ += shiftStep_;
+            shiftPhase_ -= std::floor(shiftPhase_);
+            // A head restarts where its phase wraps: head 0 at 0, head 1 at one half.
+            const bool crossedHalf = (before < 0.5) != (shiftPhase_ < 0.5);
+            if (crossedHalf) {
+                const double p2 = shiftPhase_ < 0.5 ? shiftPhase_ + 0.5 : shiftPhase_ - 0.5;
+                if (std::abs(shiftPhase_ - before) > 0.5) alignHead(0, shiftPhase_, p2, i);
+                else alignHead(1, p2, shiftPhase_, i);
+            }
+        }
+
+        const double freeze = freeze_.value();
+        const auto whole = [](double d) { return std::floor(d); };
+        Stereo y{tap(bufferL_, delay_, lfoL, i), tap(bufferR_, delay_, lfoR, i)};
+        Stereo raw{};
+        if (freeze > 0.0 || !freeze_.settledAt(0.0)) raw = {bufferL_.read(whole(delay_), i), bufferR_.read(whole(delay_), i)};
+        if (fadeLeft_ > 0) {
+            const double t = 1.0 - static_cast<double>(--fadeLeft_) / fadeLength_;
+            y.l += t * (tap(bufferL_, nextDelay_, lfoL, i) - y.l);
+            y.r += t * (tap(bufferR_, nextDelay_, lfoR, i) - y.r);
+            raw.l += t * (bufferL_.read(whole(nextDelay_), i) - raw.l);
+            raw.r += t * (bufferR_.read(whole(nextDelay_), i) - raw.r);
+            if (fadeLeft_ == 0) delay_ = nextDelay_;
+        }
+        frozen_[i] = raw;
+
+        if (shiftBlend_ != dcForBlend_) {
+            dcForBlend_ = shiftBlend_;
+            loopDcK_ = OnePole::coefficient(kLoopDcHz + shiftBlend_ * (kShiftedDcHz - kLoopDcHz), sampleRate_);
+        }
+        dcK_[i] = loopDcK_;
+
+        double hz = filterHz_.next();
+        // Shifting up moves the highest frequencies past the limit of the sample rate, where they
+        // fold back as noise. Lower the filter so that little is left up there.
+        if (shiftBlend_ > 0.0 && shiftRatio_ > 1.0) hz = std::min(hz, 0.45 * sampleRate_ / (1.0 + shiftBlend_ * (shiftRatio_ - 1.0)));
+        const double res = resonance_.next();
+        if (hz != filterForHz_ || res != filterForRes_) {
+            filterForHz_ = hz;
+            filterForRes_ = res;
+            filterC_ = ResonantLowpass::design(hz, res, sampleRate_);
+            filterOpen_ = std::clamp((hz - 18000.0) / 2000.0, 0.0, 1.0); // 20 kHz = off
+        }
+        const double lowL = filterL_.process(y.l, filterC_);
+        const double lowR = filterR_.process(y.r, filterC_);
+        if (filterOpen_ < 1.0) {
+            y.l = lowL + filterOpen_ * (y.l - lowL);
+            y.r = lowR + filterOpen_ * (y.r - lowR);
+        }
+        loop[i] = y;
+    }
+}
+
+void FeedbackLine::feedbackGains(double* gains, int n) noexcept {
+    for (int i = 0; i < n; ++i) gains[i] = feedback_.next();
+}
+
+double FeedbackLine::governorGain(double loopGain) const noexcept {
+    // Inactive below 90 % feedback, fully active from 100 %. There it holds a self-sustaining
+    // loop near kGovernorRms instead of letting it pile up against the safety curve.
+    const double s = std::clamp((loopGain - 0.9) * 10.0, 0.0, 1.0);
+    if (s <= 0.0) return 1.0;
+    // Mean power over exactly one loop length. Whatever a loop sustains repeats once per loop, so
+    // this value stays constant and the gain does not modulate the sound. An ordinary envelope
+    // follower ripples, and over thousands of passes that ripple reshapes a held sound.
+    constexpr double limit = kGovernorRms * kGovernorRms;
+    const double power = 0.5 * static_cast<double>(energy_) / (kEnergyScale * static_cast<double>(window_));
+    if (power <= limit) return 1.0;
+    const double strength = s * s * (3.0 - 2.0 * s);
+    return std::pow(power / limit, -0.5 * strength);
+}
+
+std::int64_t FeedbackLine::energyOf(double l, double r) noexcept {
+    return static_cast<std::int64_t>((l * l + r * r) * kEnergyScale);
+}
+
+void FeedbackLine::updateWindow() noexcept {
+    // Follow a delay change a few samples at a time, so a 5 s jump causes no CPU spike.
+    const auto target = static_cast<std::ptrdiff_t>(nextDelay_);
+    for (int i = 0; i < kWindowStepsPerSample && window_ != target; ++i) {
+        if (window_ < target) {
+            ++window_;
+            energy_ += energyOf(bufferL_.at(window_), bufferR_.at(window_));
+        } else {
+            energy_ -= energyOf(bufferL_.at(window_), bufferR_.at(window_));
+            --window_;
+        }
+    }
+}
+
+void FeedbackLine::write(const Stereo* input, const Stereo* feedback, const double* loopGain, int n) noexcept {
+    for (int i = 0; i < n; ++i) {
+        const double hold = governorGain(loopGain[i]), in = input_.next(), drive = drive_.next(), freeze = freeze_.next();
+        const double l = dcL_.highpass(saturate(input[i].l * in + hold * feedback[i].l, drive), dcK_[i]);
+        const double r = dcR_.highpass(saturate(input[i].r * in + hold * feedback[i].r, drive), dcK_[i]);
+        Stereo store{SafetyCurve::apply(l), SafetyCurve::apply(r)};
+        if (freeze >= 1.0) {
+            store = frozen_[i]; // bit-exact repetition
+        } else if (freeze > 0.0) {
+            store.l += freeze * (frozen_[i].l - store.l);
+            store.r += freeze * (frozen_[i].r - store.r);
+        }
+        energy_ += energyOf(store.l, store.r) - energyOf(bufferL_.at(window_), bufferR_.at(window_));
+        bufferL_.push(store.l);
+        bufferR_.push(store.r);
+        updateWindow();
+    }
+}
+
+void FeedbackLine::addOutput(const Stereo* input, const Stereo* loop, Stereo* mix, int n) noexcept {
+    for (int i = 0; i < n; ++i) {
+        const double wet = wet_.next(), dry = dry_.next(), widen = width_.next(), pan = pan_.next();
+        const double level = output_.next() * power_.next();
+        double l = wet * loop[i].l + dry * input[i].l, r = wet * loop[i].r + dry * input[i].r;
+        const double side = 0.5 * (l - r) * widen;
+        l = (l + side) * std::min(1.0, 1.0 - pan);
+        r = (r - side) * std::min(1.0, 1.0 + pan);
+        mix[i].l += level * l;
+        mix[i].r += level * r;
+    }
+    if (!wantRunning_ && power_.settledAt(0.0)) {
+        running_ = false;
+        cleared_ = 0;
+        filterL_.reset();
+        filterR_.reset();
+        dcL_.reset();
+        dcR_.reset();
+        energy_ = 0;
+        window_ = 1;
+    }
+}
+
+} // namespace feedarch
