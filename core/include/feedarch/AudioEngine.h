@@ -20,6 +20,12 @@ public:
     void process(const float* const* in, int numIn, float* const* out, int numOut, int numSamples) noexcept;
 
     ParameterStore& parameters() noexcept { return params_; }
+    // For the GUI's stability display; safe to read from any thread.
+    // loopGain: upper bound of the network's loop gain, 1 = 100 %. Above 1 it can sustain itself.
+    // governorGain: how far the governor is holding feedback back, 1 = not at all.
+    float loopGain() const noexcept { return loopGain_.load(std::memory_order_relaxed); }
+    float governorGain() const noexcept { return governorGain_.load(std::memory_order_relaxed); }
+
     int latencySamples() const noexcept { return limiter_.latency(); }
 
 private:
@@ -27,6 +33,8 @@ private:
 
     ParameterStore params_;
     std::array<FeedbackLine, kNumLines> lines_;
+    FeedbackMatrix matrix_;
+    std::atomic<float> loopGain_{0.0f}, governorGain_{1.0f};
     LookaheadLimiter limiter_;
     Smoother inputGain_, dryGain_, wetGain_, outputGain_;
     OnePole inputDcL_, inputDcR_;

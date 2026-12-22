@@ -1,7 +1,7 @@
 # FEEDARCH
 
-Experimental feedback processor. Version 0.2.0 contains **Phases 1 and 2**: the
-framework-independent DSP core with eight independent stereo feedback lines. There is no matrix,
+Experimental feedback processor. Version 0.4.0 contains **Phases 1 to 3 and the first half of Phase 4**: the
+framework-independent DSP core with eight stereo feedback lines and the 8 x 8 matrix. There is no
 plugin or GUI yet.
 
 ## Build and test
@@ -13,6 +13,7 @@ Needs CMake 3.22+ and a C++20 compiler. There are no other dependencies.
     ctest --test-dir build -C Release --output-on-failure      # add -LE soak to skip the long tests
 
 Sanitizers: `-DFEEDARCH_SANITIZE=address,undefined` or `-DFEEDARCH_SANITIZE=thread`.
+The thread build is slow; `feedarch_tests --only thread` runs just the test that uses two threads.
 
 ## Listen
 
@@ -21,7 +22,7 @@ Sanitizers: `-DFEEDARCH_SANITIZE=address,undefined` or `-DFEEDARCH_SANITIZE=thre
 
 Run `feedarch_render` without arguments to list the parameters.
 
-    build/feedarch_demo demo.wav        # one phrase, dry and then through eight lines
+    build/feedarch_demo demo.wav        # one phrase, dry and then through the matrix
 
 ## Layout
 
@@ -34,9 +35,20 @@ Run `feedarch_render` without arguments to list the parameters.
 ## What works
 
 - Eight stereo lines. Line 1 is on by default; switch the others on with `lineN.enabled=1`.
-- Every line has input level, delay (1 ms to 5 s), feedback (0 to 120 %), pitch (+/-24 semitones),
+- Every line has input level, delay (1 ms to 5 s), feedback (-120 to 120 %), pitch (+/-24 semitones),
   fine pitch, resonant filter, saturation, delay modulation, width, pan, dry/wet, output level,
   mute, solo, freeze and on/off.
+- Filter types (`lineN.filter.type`): 0 low-pass, 1 high-pass, 2 band-pass, 3 notch, 4 comb, 5 twin.
+- Distortion types (`lineN.saturation.type`): 0 soft, 1 hard, 2 asymmetric, 3 fold, 4 bits, 5 shred.
+  `oversampling`: 0 off, 1 = 2x, 2 = 4x (default), 3 = 8x at 44.1 and 48 kHz; higher sample rates use less. Not used for bit reduction, nor in loops
+  so short that the oversampling filter would change their pitch.
+- Resonator (`lineN.resonator`, `.model`, `.tune`, `.decay`): 0 string, 1 bell, 2 metal, 3 glass.
+- The matrix: `line2.from5=60` sends line 5 into line 2. All 64 connections work, -120 to 120 %;
+  a line's connection to itself is its feedback control. Sends are taken before width, pan, output
+  level and mute, so a muted line still feeds the others.
+- Ready-made serial and parallel routings in `Routing.h`; any other values are free routing.
+- Lines that feed each other in a circle share one energy control. A chain without a way back is
+  not held back at all.
 - At 100 % feedback the sound holds. Above that it grows, then settles at a controlled level.
 - Freeze repeats the loop bit-exact, ignores new input, and can still be transposed and filtered.
 - Output never exceeds -1 dBFS (sample peak). The limiter adds 2 ms of latency, reported by
@@ -44,8 +56,9 @@ Run `feedarch_render` without arguments to list the parameters.
 
 ## Known limits
 
-- Lines feed back only into themselves. Cross-feedback is Phase 3.
-- Saturation and the safety curve are not oversampled, so heavy drive can alias (Phase 4).
+- `loopGain()` is an upper bound. With mixed polarities a network can fade out even when it shows
+  more than 100 %.
+- The safety curve is not oversampled, so extreme overloads can alias.
 - The pitch shifter suits notes and chords. Drums and other sharp attacks can smear or double.
 - With pitch shifting on, the loop removes content below 20 Hz, and shifting up also lowers the
   filter, so that repeated passes do not collect rumble or folded-back noise.

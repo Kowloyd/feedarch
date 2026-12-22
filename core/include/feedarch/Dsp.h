@@ -102,39 +102,6 @@ private:
     double z_ = 0.0;
 };
 
-// Two-pole resonant low-pass (state-variable, bilinear), scaled so that its highest gain at any
-// frequency is 1. Inside a loop, resonance then selects which frequency survives longest instead
-// of making the loop run away.
-class ResonantLowpass {
-public:
-    struct Coefficients {
-        double g = 0.0, k = 0.0, a = 0.0, scale = 1.0;
-    };
-    // resonance 0-1 maps to Q 0.707-12.
-    static Coefficients design(double hz, double resonance, double sampleRate) noexcept {
-        constexpr double flatQ = 0.5 * std::numbers::sqrt2;
-        const double q = flatQ * std::pow(12.0 / flatQ, resonance);
-        const double g = std::tan(std::numbers::pi * std::min(hz, 0.49 * sampleRate) / sampleRate);
-        const double k = 1.0 / q;
-        const double peak = resonance > 0.0 ? q / std::sqrt(1.0 - 0.25 / (q * q)) : 1.0;
-        return {g, k, 1.0 / (1.0 + g * (g + k)), 1.0 / peak};
-    }
-    double process(double x, const Coefficients& c) noexcept {
-        const double v = c.a * (s1_ + c.g * (x - s2_));
-        const double low = s2_ + c.g * v;
-        s1_ = 2.0 * v - s1_;
-        s2_ = 2.0 * low - s2_;
-        return c.scale * low;
-    }
-    void reset() noexcept { s1_ = s2_ = 0.0; }
-
-private:
-    double s1_ = 0.0, s2_ = 0.0;
-};
-
-// tanh with a small-signal gain of 1. It never raises a level, so it is safe in a loop.
-inline double saturate(double x, double drive) noexcept { return drive > 1e-6 ? std::tanh(drive * x) / drive : x; }
-
 // Straight line up to kKnee, then bends smoothly and never exceeds kCeiling.
 // Material below the knee passes bit-exact, so a held sound is not worn down.
 struct SafetyCurve {

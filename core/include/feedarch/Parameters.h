@@ -11,28 +11,38 @@ namespace feedarch {
 inline constexpr int kNumLines = 8;
 
 // Parameters of the whole plugin. The line parameters follow them in the same index space.
-enum class Param : std::size_t { InputLevel, OutputLevel, Mix, FirstLine };
+enum class Param : std::size_t { InputLevel, OutputLevel, Mix, Oversampling, FirstLine };
 
 // Parameters that each of the eight lines has.
 enum class LineParam : std::size_t {
     Enabled, InputLevel, Delay, Feedback, Pitch, FinePitch, FilterFreq, Resonance, Saturation,
-    ModDepth, ModRate, Width, Pan, Mix, OutputLevel, Mute, Solo, Freeze, Count
+    ModDepth, ModRate, Width, Pan, Mix, OutputLevel, Mute, Solo, Freeze,
+    FilterType, SaturationType, Resonator, ResonatorModel, ResonatorTune, ResonatorDecay, Count
 };
 
 inline constexpr std::size_t kNumLineParams = static_cast<std::size_t>(LineParam::Count);
 inline constexpr std::size_t kNumGlobalParams = static_cast<std::size_t>(Param::FirstLine);
-inline constexpr std::size_t kNumParams = kNumGlobalParams + kNumLines * kNumLineParams;
+inline constexpr std::size_t kNumSends = kNumLines * (kNumLines - 1);
+inline constexpr std::size_t kNumParams = kNumGlobalParams + kNumLines * kNumLineParams + kNumSends;
 
 // `line` counts from 0.
 constexpr Param lineParam(int line, LineParam p) noexcept {
     return static_cast<Param>(kNumGlobalParams + static_cast<std::size_t>(line) * kNumLineParams + static_cast<std::size_t>(p));
 }
 
+// Matrix connection between two lines, counted from 0. A line's connection to itself is its
+// Feedback control (negative values invert the polarity there too), so all 64 connections are covered without a duplicate.
+constexpr Param sendParam(int from, int to) noexcept {
+    if (from == to) return lineParam(from, LineParam::Feedback);
+    const int column = from < to ? from : from - 1;
+    return static_cast<Param>(kNumGlobalParams + kNumLines * kNumLineParams + static_cast<std::size_t>(to * (kNumLines - 1) + column));
+}
+
 struct ParameterInfo {
     std::uint32_t id;  // Permanent: used by presets and host automation. Never reuse.
     int line;          // 0 = whole plugin, 1-8 = feedback line
     const char* name;  // Permanent: see parameterKey().
-    const char* unit;  // "switch" = off below 0.5, on from 0.5
+    const char* unit;  // "switch" = off below 0.5, on from 0.5; "choice" = whole numbers
     float min, max, def;
 };
 
@@ -42,6 +52,7 @@ constexpr std::array<ParameterInfo, kNumParams> makeParameterInfo() {
     a[0] = {0x0001, 0, "input.level", "dB", -60.0f, 12.0f, 0.0f};
     a[1] = {0x0002, 0, "output.level", "dB", -60.0f, 12.0f, 0.0f};
     a[2] = {0x0003, 0, "output.mix", "%", 0.0f, 100.0f, 50.0f};
+    a[3] = {0x0004, 0, "oversampling", "choice", 0, 3, 2}; // for distortion: off, 2x, 4x, 8x
 
     // Starting points that already differ in time, colour and position. The full identities
     // (resonator, spectral, granular ...) need the modules of Phase 4.
@@ -59,7 +70,7 @@ constexpr std::array<ParameterInfo, kNumParams> makeParameterInfo() {
         add(0x04, "enabled", "switch", 0, 1, line == 1 ? 1.0f : 0.0f);
         add(0x05, "input", "dB", -60, 12, 0);
         add(0x01, "delay", "ms", 1, 5000, s.delay);
-        add(0x02, "feedback", "%", 0, 120, s.feedback);
+        add(0x02, "feedback", "%", -120, 120, s.feedback);
         add(0x06, "pitch", "semitones", -24, 24, 0);
         add(0x07, "fine", "cents", -100, 100, 0);
         add(0x03, "filter", "Hz", 20, 20000, s.filter);
@@ -74,7 +85,18 @@ constexpr std::array<ParameterInfo, kNumParams> makeParameterInfo() {
         add(0x10, "mute", "switch", 0, 1, 0);
         add(0x11, "solo", "switch", 0, 1, 0);
         add(0x12, "freeze", "switch", 0, 1, 0);
+        add(0x13, "filter.type", "choice", 0, 5, 0);     // see FilterType
+        add(0x14, "saturation.type", "choice", 0, 5, 0); // see SaturationType
+        add(0x15, "resonator", "%", 0, 100, 0);
+        add(0x16, "resonator.model", "choice", 0, 3, 0); // see ResonatorModel
+        add(0x17, "resonator.tune", "Hz", 30, 4000, 220);
+        add(0x18, "resonator.decay", "s", 0.05f, 30, 2);
     }
+    // Key "line2.from5": what line 2 receives from line 5. Negative values invert the polarity.
+    constexpr const char* from[kNumLines] = {"from1", "from2", "from3", "from4", "from5", "from6", "from7", "from8"};
+    for (int to = 1; to <= kNumLines; ++to)
+        for (int f = 1; f <= kNumLines; ++f)
+            if (to != f) a[i++] = {(static_cast<std::uint32_t>(to) << 8) + 0x40 + static_cast<std::uint32_t>(f), to, from[f - 1], "%", -120, 120, 0};
     return a;
 }
 } // namespace detail

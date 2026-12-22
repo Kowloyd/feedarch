@@ -31,24 +31,28 @@ void FeedbackLine::prepare(double sampleRate) {
     pitchWindow_ = std::round(kPitchSeconds * sampleRate);
     alignRange_ = static_cast<int>(kAlignSeconds * sampleRate);
     alignStep_ = std::max(1, static_cast<int>(sampleRate / 12000.0));
-    for (auto* s : {&power_, &input_, &feedback_, &pitchBlend_, &width_, &pan_, &wet_, &dry_, &output_, &freeze_})
+    for (auto* s : {&power_, &input_, &pitchBlend_, &width_, &pan_, &wet_, &dry_, &output_, &freeze_})
         s->prepare(sampleRate, 0.02);
     for (auto* s : {&semitones_, &filterHz_, &resonance_, &drive_, &modDepth_, &modHz_}) s->prepare(sampleRate, 0.03);
     dcForBlend_ = -1.0;
-    filterForHz_ = -1.0;
+    filter_.prepare(sampleRate);
+    saturation_.prepare(sampleRate);
+    resonator_.prepare(sampleRate);
     reset();
 }
 
 void FeedbackLine::reset() noexcept {
     bufferL_.reset();
     bufferR_.reset();
-    filterL_.reset();
-    filterR_.reset();
+    filter_.reset();
+    saturation_.reset();
+    resonator_.reset();
     dcL_.reset();
     dcR_.reset();
     energy_ = 0;
     window_ = 1;
     delay_ = nextDelay_ = wantedDelay_;
+    latency_ = nextLatency_ = wantedLatency_;
     fadeLeft_ = 0;
     modPhase_ = shiftPhase_ = headOffset_[0] = headOffset_[1] = 0.0;
     cleared_ = bufferL_.size();
@@ -58,6 +62,28 @@ double FeedbackLine::delaySamplesFor(double ms) const noexcept {
     double d = std::min(ms * 0.001, kMaxDelaySeconds) * sampleRate_;
     if (ms >= kWholeSampleMs) d = std::round(d);
     return std::max(d, kNearest);
+}
+
+void FeedbackLine::chooseOversampling(const LineSettings& s, bool jump) noexcept {
+    // Bit reduction is meant to alias. A loop too short to absorb the latency keeps its tuning
+    // instead of its oversampling.
+    const bool useful = s.saturation > 0.0 && s.saturationType != SaturationType::Bits
+                        && wantedDelay_ - SaturationProcessor::kLatency >= kNearest;
+    // High sample rates already leave room for harmonics: 8x at 48 kHz, at most 2x at 192 kHz.
+    int factor = useful ? s.oversampling : 1;
+    while (factor > 1 && factor * sampleRate_ > 400000.0) factor /= 2;
+    const int latency = factor > 1 ? SaturationProcessor::kLatency : 0;
+    if (jump) {
+        saturation_.setFactor(factor);
+        latency_ = nextLatency_ = wantedLatency_ = latency;
+    } else if (factor == saturation_.factor()) {
+        wantedLatency_ = latency;
+    } else if (latency_ == 0 && nextLatency_ == 0 && fadeLeft_ == 0) {
+        saturation_.setFactor(factor); // the oversampled path is silent now
+        wantedLatency_ = latency;
+    } else {
+        wantedLatency_ = 0; // fade it out first; a later block switches the factor
+    }
 }
 
 void FeedbackLine::apply(const LineSettings& s, bool snap) noexcept {
@@ -76,7 +102,6 @@ void FeedbackLine::apply(const LineSettings& s, bool snap) noexcept {
         input_.snap(0.0);
         input_.setTarget(s.inputGain);
     }
-    to(feedback_, s.feedback);
     to(semitones_, s.semitones);
     to(pitchBlend_, s.semitones != 0.0 ? 1.0 : 0.0);
     to(filterHz_, s.filterHz);
@@ -95,6 +120,10 @@ void FeedbackLine::apply(const LineSettings& s, bool snap) noexcept {
         delay_ = nextDelay_ = wantedDelay_;
         fadeLeft_ = 0;
     }
+    chooseOversampling(s, jump);
+    filter_.setType(s.filterType, jump);
+    saturation_.setType(s.saturationType, jump);
+    resonator_.apply(s.resonator, jump);
 }
 
 void FeedbackLine::idle(int n) noexcept {
@@ -107,7 +136,7 @@ void FeedbackLine::idle(int n) noexcept {
 // Called when a read head restarts and is silent. Picks the starting point, within one search
 // range, where its audio best matches the other head, so that the two do not cancel or detune.
 void FeedbackLine::alignHead(int head, double phase, double otherPhase, int ahead) noexcept {
-    const double start = std::max(delay_ - 0.5 * pitchWindow_, kNearest);
+    const double start = std::max(readDelay() - 0.5 * pitchWindow_, kNearest);
     const auto mine = static_cast<std::ptrdiff_t>(start + pitchWindow_ * phase) - ahead;
     const auto other = static_cast<std::ptrdiff_t>(start + pitchWindow_ * otherPhase + headOffset_[1 - head]) - ahead;
     const auto mono = [this](std::ptrdiff_t back) { return bufferL_.at(back) + bufferR_.at(back); };
@@ -156,8 +185,9 @@ double FeedbackLine::tap(const DelayBuffer& b, double delay, double lfo, int ahe
 void FeedbackLine::read(Stereo* loop, int n) noexcept {
     for (int i = 0; i < n; ++i) {
         // Delay changes crossfade between two read positions: no click and no pitch sweep.
-        if (fadeLeft_ == 0 && wantedDelay_ != delay_) {
+        if (fadeLeft_ == 0 && (wantedDelay_ != delay_ || wantedLatency_ != latency_)) {
             nextDelay_ = wantedDelay_;
+            nextLatency_ = wantedLatency_;
             fadeLeft_ = fadeLength_;
         }
         modAmount_ = modDepth_.next() * kModSeconds * sampleRate_;
@@ -190,18 +220,25 @@ void FeedbackLine::read(Stereo* loop, int n) noexcept {
 
         const double freeze = freeze_.value();
         const auto whole = [](double d) { return std::floor(d); };
-        Stereo y{tap(bufferL_, delay_, lfoL, i), tap(bufferR_, delay_, lfoR, i)};
+        Stereo y{tap(bufferL_, readDelay(), lfoL, i), tap(bufferR_, readDelay(), lfoR, i)};
+        double oversampled = latency_ > 0 ? 1.0 : 0.0;
         Stereo raw{};
         if (freeze > 0.0 || !freeze_.settledAt(0.0)) raw = {bufferL_.read(whole(delay_), i), bufferR_.read(whole(delay_), i)};
         if (fadeLeft_ > 0) {
             const double t = 1.0 - static_cast<double>(--fadeLeft_) / fadeLength_;
-            y.l += t * (tap(bufferL_, nextDelay_, lfoL, i) - y.l);
-            y.r += t * (tap(bufferR_, nextDelay_, lfoR, i) - y.r);
+            const double next = nextDelay_ - nextLatency_;
+            y.l += t * (tap(bufferL_, next, lfoL, i) - y.l);
+            y.r += t * (tap(bufferR_, next, lfoR, i) - y.r);
+            oversampled += t * ((nextLatency_ > 0 ? 1.0 : 0.0) - oversampled);
             raw.l += t * (bufferL_.read(whole(nextDelay_), i) - raw.l);
             raw.r += t * (bufferR_.read(whole(nextDelay_), i) - raw.r);
-            if (fadeLeft_ == 0) delay_ = nextDelay_;
+            if (fadeLeft_ == 0) {
+                delay_ = nextDelay_;
+                latency_ = nextLatency_;
+            }
         }
         frozen_[i] = raw;
+        oversampled_[i] = oversampled;
 
         if (shiftBlend_ != dcForBlend_) {
             dcForBlend_ = shiftBlend_;
@@ -209,44 +246,20 @@ void FeedbackLine::read(Stereo* loop, int n) noexcept {
         }
         dcK_[i] = loopDcK_;
 
-        double hz = filterHz_.next();
         // Shifting up moves the highest frequencies past the limit of the sample rate, where they
         // fold back as noise. Lower the filter so that little is left up there.
-        if (shiftBlend_ > 0.0 && shiftRatio_ > 1.0) hz = std::min(hz, 0.45 * sampleRate_ / (1.0 + shiftBlend_ * (shiftRatio_ - 1.0)));
-        const double res = resonance_.next();
-        if (hz != filterForHz_ || res != filterForRes_) {
-            filterForHz_ = hz;
-            filterForRes_ = res;
-            filterC_ = ResonantLowpass::design(hz, res, sampleRate_);
-            filterOpen_ = std::clamp((hz - 18000.0) / 2000.0, 0.0, 1.0); // 20 kHz = off
-        }
-        const double lowL = filterL_.process(y.l, filterC_);
-        const double lowR = filterR_.process(y.r, filterC_);
-        if (filterOpen_ < 1.0) {
-            y.l = lowL + filterOpen_ * (y.l - lowL);
-            y.r = lowR + filterOpen_ * (y.r - lowR);
-        }
-        loop[i] = y;
+        double limit = sampleRate_;
+        if (shiftBlend_ > 0.0 && shiftRatio_ > 1.0) limit = 0.45 * sampleRate_ / (1.0 + shiftBlend_ * (shiftRatio_ - 1.0));
+        const double hz = filterHz_.next(), res = resonance_.next();
+        loop[i] = filter_.process(y, hz, res, limit);
     }
 }
 
-void FeedbackLine::feedbackGains(double* gains, int n) noexcept {
-    for (int i = 0; i < n; ++i) gains[i] = feedback_.next();
-}
-
-double FeedbackLine::governorGain(double loopGain) const noexcept {
-    // Inactive below 90 % feedback, fully active from 100 %. There it holds a self-sustaining
-    // loop near kGovernorRms instead of letting it pile up against the safety curve.
-    const double s = std::clamp((loopGain - 0.9) * 10.0, 0.0, 1.0);
-    if (s <= 0.0) return 1.0;
-    // Mean power over exactly one loop length. Whatever a loop sustains repeats once per loop, so
-    // this value stays constant and the gain does not modulate the sound. An ordinary envelope
+LoopEnergy FeedbackLine::loopEnergy() const noexcept {
+    // Measured over exactly one loop length. Whatever a loop sustains repeats once per loop, so
+    // this value stays constant and the governor does not modulate the sound. An ordinary envelope
     // follower ripples, and over thousands of passes that ripple reshapes a held sound.
-    constexpr double limit = kGovernorRms * kGovernorRms;
-    const double power = 0.5 * static_cast<double>(energy_) / (kEnergyScale * static_cast<double>(window_));
-    if (power <= limit) return 1.0;
-    const double strength = s * s * (3.0 - 2.0 * s);
-    return std::pow(power / limit, -0.5 * strength);
+    return {static_cast<double>(energy_) / kEnergyScale, static_cast<double>(window_)};
 }
 
 std::int64_t FeedbackLine::energyOf(double l, double r) noexcept {
@@ -267,23 +280,24 @@ void FeedbackLine::updateWindow() noexcept {
     }
 }
 
-void FeedbackLine::write(const Stereo* input, const Stereo* feedback, const double* loopGain, int n) noexcept {
-    for (int i = 0; i < n; ++i) {
-        const double hold = governorGain(loopGain[i]), in = input_.next(), drive = drive_.next(), freeze = freeze_.next();
-        const double l = dcL_.highpass(saturate(input[i].l * in + hold * feedback[i].l, drive), dcK_[i]);
-        const double r = dcR_.highpass(saturate(input[i].r * in + hold * feedback[i].r, drive), dcK_[i]);
-        Stereo store{SafetyCurve::apply(l), SafetyCurve::apply(r)};
-        if (freeze >= 1.0) {
-            store = frozen_[i]; // bit-exact repetition
-        } else if (freeze > 0.0) {
-            store.l += freeze * (frozen_[i].l - store.l);
-            store.r += freeze * (frozen_[i].r - store.r);
-        }
-        energy_ += energyOf(store.l, store.r) - energyOf(bufferL_.at(window_), bufferR_.at(window_));
-        bufferL_.push(store.l);
-        bufferR_.push(store.r);
-        updateWindow();
+void FeedbackLine::store(Stereo input, Stereo feedback, int i) noexcept {
+    const double in = input_.next(), drive = drive_.next(), freeze = freeze_.next();
+    Stereo x{input.l * in + feedback.l, input.r * in + feedback.r};
+    if (resonator_.active()) x = resonator_.process({input.l * in, input.r * in}, feedback);
+    x = saturation_.process(x, drive, oversampled_[i]);
+    const double l = dcL_.highpass(x.l, dcK_[i]);
+    const double r = dcR_.highpass(x.r, dcK_[i]);
+    Stereo out{SafetyCurve::apply(l), SafetyCurve::apply(r)};
+    if (freeze >= 1.0) {
+        out = frozen_[i]; // bit-exact repetition
+    } else if (freeze > 0.0) {
+        out.l += freeze * (frozen_[i].l - out.l);
+        out.r += freeze * (frozen_[i].r - out.r);
     }
+    energy_ += energyOf(out.l, out.r) - energyOf(bufferL_.at(window_), bufferR_.at(window_));
+    bufferL_.push(out.l);
+    bufferR_.push(out.r);
+    updateWindow();
 }
 
 void FeedbackLine::addOutput(const Stereo* input, const Stereo* loop, Stereo* mix, int n) noexcept {
@@ -300,8 +314,9 @@ void FeedbackLine::addOutput(const Stereo* input, const Stereo* loop, Stereo* mi
     if (!wantRunning_ && power_.settledAt(0.0)) {
         running_ = false;
         cleared_ = 0;
-        filterL_.reset();
-        filterR_.reset();
+        filter_.reset();
+        saturation_.reset();
+        resonator_.reset();
         dcL_.reset();
         dcR_.reset();
         energy_ = 0;

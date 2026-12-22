@@ -19,6 +19,7 @@ bool AudioEngine::prepare(double sampleRate) {
     ready_ = false;
     if (!(sampleRate >= 44100.0 && sampleRate <= 192000.0)) return false;
     for (auto& line : lines_) line.prepare(sampleRate);
+    matrix_.prepare(sampleRate);
     limiter_.prepare(sampleRate, 0.002, 0.15, kOutputCeiling);
     for (auto* s : {&inputGain_, &dryGain_, &wetGain_, &outputGain_}) s->prepare(sampleRate, 0.02);
     inputDcK_ = OnePole::coefficient(5.0, sampleRate);
@@ -44,8 +45,12 @@ void AudioEngine::readParameters(bool snap) noexcept {
     apply(outputGain_, fromDb(params_.get(Param::OutputLevel)));
 
     const auto on = [this](int line, LineParam p) { return params_.get(line, p) >= 0.5f; };
+    const auto choice = [](double v) { return static_cast<int>(std::lround(v)); };
+    const int oversampling = 1 << choice(params_.get(Param::Oversampling));
     bool anySolo = false;
     for (int i = 0; i < kNumLines; ++i) anySolo |= on(i, LineParam::Solo) && on(i, LineParam::Enabled);
+    MatrixGains gains;
+    unsigned recirculating = 0;
     for (int i = 0; i < kNumLines; ++i) {
         const auto get = [this, i](LineParam p) { return static_cast<double>(params_.get(i, p)); };
         const bool audible = !on(i, LineParam::Mute) && (!anySolo || on(i, LineParam::Solo));
@@ -54,11 +59,17 @@ void AudioEngine::readParameters(bool snap) noexcept {
         s.freeze = on(i, LineParam::Freeze);
         s.inputGain = fromDb(get(LineParam::InputLevel));
         s.delayMs = get(LineParam::Delay);
-        s.feedback = get(LineParam::Feedback) * 0.01;
         s.semitones = get(LineParam::Pitch) + get(LineParam::FinePitch) * 0.01;
         s.filterHz = get(LineParam::FilterFreq);
         s.resonance = get(LineParam::Resonance) * 0.01;
         s.saturation = get(LineParam::Saturation) * 0.01;
+        s.filterType = static_cast<FilterType>(choice(get(LineParam::FilterType)));
+        s.saturationType = static_cast<SaturationType>(choice(get(LineParam::SaturationType)));
+        s.oversampling = oversampling;
+        s.resonator.model = static_cast<ResonatorModel>(choice(get(LineParam::ResonatorModel)));
+        s.resonator.amount = get(LineParam::Resonator) * 0.01;
+        s.resonator.hz = get(LineParam::ResonatorTune);
+        s.resonator.decay = get(LineParam::ResonatorDecay);
         s.modDepth = get(LineParam::ModDepth) * 0.01;
         s.modHz = get(LineParam::ModRate);
         s.width = get(LineParam::Width) * 0.01;
@@ -66,7 +77,12 @@ void AudioEngine::readParameters(bool snap) noexcept {
         s.mix = get(LineParam::Mix) * 0.01;
         s.outputGain = audible ? fromDb(get(LineParam::OutputLevel)) : 0.0;
         lines_[static_cast<std::size_t>(i)].apply(s, snap);
+        if (s.enabled && !s.freeze) recirculating |= 1u << i;
+        for (int from = 0; from < kNumLines; ++from)
+            gains[static_cast<std::size_t>(i)][static_cast<std::size_t>(from)] = static_cast<double>(params_.get(sendParam(from, i))) * 0.01;
     }
+    matrix_.apply(gains, recirculating, snap);
+    loopGain_.store(static_cast<float>(matrix_.loopGain()), std::memory_order_relaxed);
 }
 
 void AudioEngine::process(const float* const* in, int numIn, float* const* out, int numOut, int numSamples) noexcept {
@@ -78,8 +94,10 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
     readParameters(snapNext_);
     snapNext_ = false;
 
-    Stereo dry[kChunk], send[kChunk], wet[kChunk], loop[kNumLines][kChunk], back[kChunk];
-    double gain[kChunk];
+    Stereo dry[kChunk], send[kChunk], wet[kChunk], loop[kNumLines][kChunk], back[kNumLines][kChunk];
+    std::array<LoopEnergy, kNumLines> energy;
+    std::array<double, kNumLines> hold;
+    double lowestHold = 1.0;
 
     for (int start = 0; start < numSamples; start += kChunk) {
         const int n = std::min(kChunk, numSamples - start);
@@ -90,24 +108,32 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
             send[i] = {inputDcL_.highpass(dry[i].l * g, inputDcK_), inputDcR_.highpass(dry[i].r * g, inputDcK_)};
         }
 
-        // All lines are read before any is written. Phase 3 puts the matrix between the two steps;
-        // until then every line feeds back only into itself.
+        // Read every line, mix through the matrix, then write every line. A chunk is shorter than
+        // the shortest loop, so no path through the matrix gains extra delay.
+        unsigned running = 0;
         for (int k = 0; k < kNumLines; ++k) {
             auto& line = lines_[static_cast<std::size_t>(k)];
-            if (line.active()) line.read(loop[k], n);
+            if (line.active()) {
+                running |= 1u << k;
+                line.read(loop[k], n);
+            } else {
+                line.idle(n);
+            }
+        }
+        matrix_.mix(loop, running, back, n);
+        for (int i = 0; i < n; ++i) {
+            for (std::size_t k = 0; k < energy.size(); ++k) energy[k] = lines_[k].loopEnergy();
+            matrix_.govern(energy, i, hold);
+            for (int k = 0; k < kNumLines; ++k) {
+                if (!(running & 1u << k)) continue;
+                const auto u = static_cast<std::size_t>(k);
+                lines_[u].store(send[i], {hold[u] * back[k][i].l, hold[u] * back[k][i].r}, i);
+                lowestHold = std::min(lowestHold, hold[u]);
+            }
         }
         std::fill_n(wet, n, Stereo{});
-        for (int k = 0; k < kNumLines; ++k) {
-            auto& line = lines_[static_cast<std::size_t>(k)];
-            if (!line.active()) {
-                line.idle(n);
-                continue;
-            }
-            line.feedbackGains(gain, n);
-            for (int i = 0; i < n; ++i) back[i] = {loop[k][i].l * gain[i], loop[k][i].r * gain[i]};
-            line.write(send, back, gain, n);
-            line.addOutput(send, loop[k], wet, n);
-        }
+        for (int k = 0; k < kNumLines; ++k)
+            if (running & 1u << k) lines_[static_cast<std::size_t>(k)].addOutput(send, loop[k], wet, n);
 
         for (int i = 0; i < n; ++i) {
             const double d = dryGain_.next(), w = wetGain_.next(), o = outputGain_.next();
@@ -120,6 +146,7 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
             }
         }
     }
+    governorGain_.store(static_cast<float>(lowestHold), std::memory_order_relaxed);
 }
 
 } // namespace feedarch
