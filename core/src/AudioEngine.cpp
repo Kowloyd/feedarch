@@ -1,5 +1,7 @@
 #include "feedarch/AudioEngine.h"
 
+#include <cstring>
+
 namespace feedarch {
 
 namespace {
@@ -20,6 +22,8 @@ bool AudioEngine::prepare(double sampleRate) {
     if (!(sampleRate >= 44100.0 && sampleRate <= 192000.0)) return false;
     for (int i = 0; i < kNumLines; ++i) lines_[static_cast<std::size_t>(i)].prepare(sampleRate, i);
     master_.prepare(sampleRate);
+    infinite_.prepare(sampleRate);
+    memory_.prepare(sampleRate);
     control_.prepare(sampleRate);
     sampleRate_ = sampleRate;
     matrix_.prepare(sampleRate);
@@ -34,6 +38,8 @@ bool AudioEngine::prepare(double sampleRate) {
 void AudioEngine::reset() noexcept {
     for (auto& line : lines_) line.reset();
     master_.reset();
+    infinite_.reset();
+    memory_.reset();
     limiter_.reset();
     inputDcL_.reset();
     inputDcR_.reset();
@@ -58,10 +64,11 @@ void AudioEngine::applyLine(int i, bool snap) noexcept {
     const bool audible = !on(i, LineParam::Mute) && (!anySolo || on(i, LineParam::Solo));
     LineSettings s;
     s.enabled = on(i, LineParam::Enabled);
-    s.freeze = on(i, LineParam::Freeze);
+    s.freeze = on(i, LineParam::Freeze) || value(Param::InfiniteFreeze) >= 0.5;
     s.inputGain = fromDb(get(LineParam::InputLevel));
     s.delayMs = get(LineParam::Delay);
     s.semitones = get(LineParam::Pitch) + get(LineParam::FinePitch) * 0.01;
+    s.homing = value(Param::Infinite) >= 0.5;
     s.filterHz = get(LineParam::FilterFreq);
     s.resonance = get(LineParam::Resonance) * 0.01;
     s.saturation = get(LineParam::Saturation) * 0.01;
@@ -92,12 +99,12 @@ void AudioEngine::applyMatrix(bool snap) noexcept {
     MatrixGains gains;
     unsigned recirculating = 0;
     for (int to = 0; to < kNumLines; ++to) {
-        if (value(to, LineParam::Enabled) >= 0.5 && value(to, LineParam::Freeze) < 0.5) recirculating |= 1u << to;
+        if (value(to, LineParam::Enabled) >= 0.5 && value(to, LineParam::Freeze) < 0.5 && value(Param::InfiniteFreeze) < 0.5) recirculating |= 1u << to;
         for (int from = 0; from < kNumLines; ++from)
             gains[static_cast<std::size_t>(to)][static_cast<std::size_t>(from)] = value(sendParam(from, to)) * 0.01;
     }
     matrix_.setRegeneration(value(Param::Regeneration) * 0.01, snap);
-    matrix_.apply(gains, recirculating, snap);
+    matrix_.apply(gains, recirculating, snap, value(Param::Infinite) >= 0.5);
     loopGain_.store(static_cast<float>(matrix_.loopGain()), std::memory_order_relaxed);
 }
 
@@ -123,6 +130,21 @@ void AudioEngine::applyMaster(bool snap) noexcept {
     m.reverbSeconds = value(Param::ReverbDecay);
     m.reverbDampingHz = value(Param::ReverbDamping);
     master_.apply(m, snap);
+    infinite_.apply(value(Param::Infinite) >= 0.5, value(Param::InfiniteRelease), value(Param::InfiniteInput) * 0.01, snap);
+    MemoryEngine::Settings k;
+    k.source = static_cast<MemorySource>(choice(value(Param::MemorySource)));
+    k.mode = static_cast<MemoryMode>(choice(value(Param::MemoryMode)));
+    k.hold = value(Param::MemoryHold) >= 0.5;
+    k.positionSeconds = value(Param::MemoryPosition);
+    k.lengthSeconds = value(Param::MemoryLength);
+    k.speed = value(Param::MemorySpeed) * 0.01;
+    k.toLines = value(Param::MemoryToLines) * 0.01;
+    k.toOutput = value(Param::MemoryToOutput) * 0.01;
+    k.regeneration = value(Param::MemoryRegeneration) * 0.01;
+    k.propagation = value(Param::Infinite) >= 0.5 ? value(Param::Propagation) * 0.01 : 0.0;
+    k.lines = 0;
+    for (int i = 0; i < kNumLines; ++i) if (value(i, LineParam::Enabled) >= 0.5) k.lines |= 1u << i;
+    memory_.apply(k, snap);
 }
 
 void AudioEngine::applyChanges(const ParameterValues& before) noexcept {
@@ -130,7 +152,8 @@ void AudioEngine::applyChanges(const ParameterValues& before) noexcept {
     bool all = before[static_cast<std::size_t>(Param::Oversampling)] != value_[static_cast<std::size_t>(Param::Oversampling)];
     for (int i = 0; i < kNumLines; ++i)
         for (const LineParam p : {LineParam::Solo, LineParam::Enabled}) all |= before[static_cast<std::size_t>(lineParam(i, p))] != value_[static_cast<std::size_t>(lineParam(i, p))];
-    if (differs(0, kNumGlobalParams)) applyMaster(false);
+    if (all || differs(0, kNumGlobalParams)) applyMaster(false);
+    for (const Param p : {Param::InfiniteFreeze, Param::Infinite}) all |= before[static_cast<std::size_t>(p)] != value_[static_cast<std::size_t>(p)];
     for (int i = 0; i < kNumLines; ++i) {
         const auto start = static_cast<std::size_t>(lineParam(i, LineParam::Enabled));
         if (all || differs(start, start + kNumLineParams)) applyLine(i, false);
@@ -145,11 +168,14 @@ void AudioEngine::followTransport(int numSamples) noexcept {
     const bool jumped = transport_.playing && (!wasPlaying_ || std::abs(transport_.seconds - songPosition_) > 0.02);
     if (jumped || snapNext_) {
         control_.restart(base_, transport_);
-        bool silent = quietFor_ > 0.1 * sampleRate_;
+        bool silent = quietFor_ > 0.1 * sampleRate_ && !keepSound_;
         for (auto& line : lines_) silent &= line.restartMovement();
         // Nothing sounds, so every control may jump to its starting value instead of gliding there
         // from wherever it happened to stand. Otherwise playback would depend on what came before.
-        if (silent) snapNext_ = true;
+        if (silent) {
+            snapNext_ = true;
+            memory_.restart();
+        }
         untilStep_ = refresh_ = 0;
         inputPeak_ = outputPeak_ = 0.0;
     }
@@ -175,7 +201,7 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
         return;
     }
     const DenormalGuard denormals;
-    for (std::size_t i = 0; i < kNumParams; ++i) base_[i] = params_.get(static_cast<Param>(i));
+    params_.readAll(base_);
     if (const ControlProgram* program = programs_.take()) control_.setProgram(*program);
     followTransport(numSamples);
     const bool moving = ControlEngine::active(base_);
@@ -216,6 +242,7 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
 
         // Read every line, mix through the matrix, then write every line. A chunk is shorter than
         // the shortest loop, so no path through the matrix gains extra delay.
+        infinite_.advance(n);
         unsigned running = 0;
         for (int k = 0; k < kNumLines; ++k) {
             auto& line = lines_[static_cast<std::size_t>(k)];
@@ -226,25 +253,41 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
                 line.idle(n);
             }
         }
-        matrix_.mix(loop, running, back, n);
+        matrix_.mix(loop, running, back, n, infinite_);
+        std::array<Stereo, kNumLines> replayed;
+        Stereo replayOut[kChunk];
         for (int i = 0; i < n; ++i) {
             for (std::size_t k = 0; k < energy.size(); ++k) energy[k] = lines_[k].loopEnergy();
-            matrix_.govern(energy, i, hold);
+            matrix_.govern(energy, i, hold, infinite_);
+            double stored = 0.0, room = 0.0;
+            for (std::size_t k = 0; k < energy.size(); ++k)
+                if (running & 1u << k) {
+                    stored += energy[k].energy;
+                    room += energy[k].length;
+                }
+            replayed.fill({});
+            replayOut[i] = memory_.play(i, room > 0.0 ? 0.5 * stored / room : 0.0, replayed);
+            const double gate = infinite_.inputGate(i);
             for (int k = 0; k < kNumLines; ++k) {
                 if (!(running & 1u << k)) continue;
                 const auto u = static_cast<std::size_t>(k);
-                lines_[u].store(send[i], {hold[u] * back[k][i].l, hold[u] * back[k][i].r}, i);
+                lines_[u].store({gate * send[i].l + replayed[u].l, gate * send[i].r + replayed[u].r}, {hold[u] * back[k][i].l, hold[u] * back[k][i].r}, i, hold[u]);
                 lowestHold = std::min(lowestHold, hold[u]);
             }
         }
         std::fill_n(wet, n, Stereo{});
         for (int k = 0; k < kNumLines; ++k)
             if (running & 1u << k) lines_[static_cast<std::size_t>(k)].addOutput(send, loop[k], wet, n);
+        for (int i = 0; i < n; ++i) {
+            memory_.record(i, send[i], wet[i]);
+            wet[i] = {wet[i].l + replayOut[i].l, wet[i].r + replayOut[i].r};
+        }
 
         for (int i = 0; i < n; ++i) {
             wet[i] = master_.process(wet[i]);
             const double wetPeak = std::max(std::abs(wet[i].l), std::abs(wet[i].r));
             outputPeak_ = std::max(outputPeak_, wetPeak);
+            if (wetPeak > 3e-5) keepSound_ = false;
             quietFor_ = wetPeak > 3e-5 ? 0 : std::min(quietFor_ + 1, 1 << 30);
             const double d = dryGain_.next(), w = wetGain_.next(), o = outputGain_.next();
             const Stereo y = limiter_.process({o * (d * dry[i].l + w * wet[i].l), o * (d * dry[i].r + w * wet[i].r)});
@@ -258,6 +301,55 @@ void AudioEngine::process(const float* const* in, int numIn, float* const* out, 
     }
     moving_ = moving;
     governorGain_.store(static_cast<float>(lowestHold), std::memory_order_relaxed);
+}
+
+namespace {
+constexpr char kSoundMagic[8] = {'F', 'E', 'E', 'D', 'S', 'N', 'D', '1'};
+template <typename T> void put(std::vector<std::uint8_t>& out, const T& v) {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(&v);
+    out.insert(out.end(), p, p + sizeof(T));
+}
+void putBlock(std::vector<std::uint8_t>& out, const std::vector<float>& v) {
+    put(out, static_cast<std::uint64_t>(v.size()));
+    const auto* p = reinterpret_cast<const std::uint8_t*>(v.data());
+    out.insert(out.end(), p, p + v.size() * sizeof(float));
+}
+} // namespace
+
+// All supported platforms are little-endian with IEEE floats, so values are stored as they are.
+std::vector<std::uint8_t> AudioEngine::saveSound() const {
+    std::vector<std::uint8_t> out;
+    if (!ready_) return out;
+    out.insert(out.end(), kSoundMagic, kSoundMagic + 8);
+    put(out, sampleRate_);
+    for (const auto& line : lines_) putBlock(out, line.exportLoop());
+    putBlock(out, memory_.exportHeld());
+    return out;
+}
+
+bool AudioEngine::restoreSound(const std::vector<std::uint8_t>& data) {
+    if (!ready_ || data.size() < 16 || std::memcmp(data.data(), kSoundMagic, 8) != 0) return false;
+    double rate = 0.0;
+    std::memcpy(&rate, data.data() + 8, 8);
+    if (!(rate >= 44100.0 && rate <= 192000.0)) return false;
+    std::array<std::vector<float>, kNumLines + 1> blocks;
+    std::size_t at = 16;
+    for (auto& b : blocks) {
+        std::uint64_t count = 0;
+        if (data.size() - at < 8) return false;
+        std::memcpy(&count, data.data() + at, 8);
+        at += 8;
+        if (count > (data.size() - at) / sizeof(float) || count % 2 != 0) return false;
+        b.resize(static_cast<std::size_t>(count));
+        if (count > 0) std::memcpy(b.data(), data.data() + at, b.size() * sizeof(float));
+        at += b.size() * sizeof(float);
+    }
+    if (at != data.size()) return false;
+    reset();
+    for (std::size_t k = 0; k < lines_.size(); ++k) lines_[k].importLoop(blocks[k], rate);
+    memory_.importHeld(blocks[kNumLines], rate);
+    keepSound_ = true;
+    return true;
 }
 
 } // namespace feedarch

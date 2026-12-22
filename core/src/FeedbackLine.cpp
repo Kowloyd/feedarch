@@ -36,6 +36,8 @@ void FeedbackLine::prepare(double sampleRate, int index) {
         s->prepare(sampleRate, 0.02);
     for (auto* s : {&semitones_, &filterHz_, &resonance_, &drive_, &modDepth_, &modHz_}) s->prepare(sampleRate, 0.03);
     dcForBlend_ = -1.0;
+    belowK_ = OnePole::coefficient(8.0, sampleRate);
+    groundK_ = 1.0 - std::exp(-1.0 / (0.3 * sampleRate));
     filter_.prepare(sampleRate);
     saturation_.prepare(sampleRate);
     resonator_.prepare(sampleRate);
@@ -43,6 +45,12 @@ void FeedbackLine::prepare(double sampleRate, int index) {
     grains_.prepare(sampleRate, static_cast<std::uint32_t>(100 + index));
     spectral_.prepare(sampleRate, static_cast<std::uint32_t>(200 + index), index / 8.0);
     space_.prepare(sampleRate);
+    for (int k = 0; k < 2; ++k) { // four-pole Butterworth low-pass at 14 kHz: nothing below 7 kHz changes
+        const double g = std::tan(std::numbers::pi * 14000.0 / sampleRate), damping = k == 0 ? 1.847759 : 0.765367;
+        airC_[k] = {g, damping, 1.0 / (1.0 + g * (g + damping)), 1.0};
+        const double low = std::tan(std::numbers::pi * 15.0 / sampleRate);
+        groundC_[k] = {low, damping, 1.0 / (1.0 + low * (low + damping)), 1.0};
+    }
     reset();
 }
 
@@ -56,6 +64,10 @@ void FeedbackLine::reset() noexcept {
     grains_.reset();
     spectral_.reset();
     space_.reset();
+    for (auto* f : {airL_, airR_, groundL_, groundR_}) f[0].reset(), f[1].reset();
+    groundPower_ = fullPower_ = 0.0;
+    belowL_.reset();
+    belowR_.reset();
     dcL_.reset();
     dcR_.reset();
     energy_ = 0;
@@ -116,7 +128,13 @@ void FeedbackLine::apply(const LineSettings& s, bool snap) noexcept {
         input_.snap(0.0);
         input_.setTarget(s.inputGain);
     }
-    to(semitones_, s.semitones);
+    if (s.homing != homing_) {
+        homing_ = s.homing;
+        pitchSign_ = 1.0;
+        homeCount_ = 0.0;
+    }
+    pitchSet_ = s.semitones;
+    to(semitones_, pitchSign_ * pitchSet_);
     to(pitchBlend_, s.semitones != 0.0 ? 1.0 : 0.0);
     to(filterHz_, s.filterHz);
     to(resonance_, s.resonance);
@@ -140,6 +158,7 @@ void FeedbackLine::apply(const LineSettings& s, bool snap) noexcept {
     resonator_.apply(s.resonator, jump);
     time_.apply(s.time, jump);
     grains_.apply(s.grain, jump);
+    grains_.setPitch(pitchSign_ * pitchSet_);
     space_.apply(s.space, jump);
     // Keep the old settings while the spectral path fades out.
     if (s.spectral.amount > 0.0 || jump) spectral_.apply(s.spectral, jump || spectralLatency_ == 0);
@@ -158,6 +177,40 @@ bool FeedbackLine::restartMovement() noexcept {
     spectral_.reset();
     space_.reset();
     return true;
+}
+
+std::vector<float> FeedbackLine::exportLoop() const {
+    std::vector<float> out;
+    if (!running_) return out;
+    // Loops shorter than a few cycles are saved several times over, so that resampling has context.
+    const auto frames = static_cast<std::ptrdiff_t>(std::max(delay_, 0.1 * sampleRate_));
+    for (std::ptrdiff_t back = frames; back >= 1; --back) {
+        out.push_back(static_cast<float>(bufferL_.at(back)));
+        out.push_back(static_cast<float>(bufferR_.at(back)));
+    }
+    return out;
+}
+
+void FeedbackLine::importLoop(const std::vector<float>& interleaved, double fromSampleRate) {
+    const auto frames = static_cast<std::ptrdiff_t>(interleaved.size() / 2);
+    if (frames < 4 || !(fromSampleRate > 0.0)) return;
+    const double step = fromSampleRate / sampleRate_;
+    const auto count = std::min(static_cast<std::ptrdiff_t>(static_cast<double>(frames) / step), static_cast<std::ptrdiff_t>(farthest_));
+    const auto at = [&](std::ptrdiff_t k, std::size_t side) {
+        const float v = interleaved[2 * static_cast<std::size_t>(std::clamp<std::ptrdiff_t>(k, 0, frames - 1)) + side];
+        return std::isfinite(v) ? SafetyCurve::apply(static_cast<double>(v)) : 0.0;
+    };
+    bufferL_.reset();
+    bufferR_.reset();
+    for (std::ptrdiff_t i = 0; i < count; ++i) {
+        const double p = static_cast<double>(i) * step;
+        const auto k = static_cast<std::ptrdiff_t>(p);
+        const double t = p - static_cast<double>(k);
+        bufferL_.push(SafetyCurve::apply(catmullRom(at(k - 1, 0), at(k, 0), at(k + 1, 0), at(k + 2, 0), t)));
+        bufferR_.push(SafetyCurve::apply(catmullRom(at(k - 1, 1), at(k, 1), at(k + 1, 1), at(k + 2, 1), t)));
+    }
+    energy_ = energyOf(bufferL_.at(1), bufferR_.at(1)); // the window grows to the loop length by itself
+    window_ = 1;
 }
 
 void FeedbackLine::idle(int n) noexcept {
@@ -217,6 +270,12 @@ void FeedbackLine::read(Stereo* loop, int n) noexcept {
         if (modAmount_ > 0.0) {
             lfoL = std::sin(2.0 * std::numbers::pi * modPhase_);
             lfoR = std::cos(2.0 * std::numbers::pi * modPhase_); // a quarter cycle apart, for width
+        }
+        if (homing_ && pitchSet_ != 0.0 && ++homeCount_ >= 2.0 * delay_) {
+            homeCount_ = 0.0;
+            pitchSign_ = -pitchSign_;
+            semitones_.setTarget(pitchSign_ * pitchSet_);
+            grains_.setPitch(pitchSign_ * pitchSet_);
         }
         shiftBlend_ = pitchBlend_.next();
         const double st = semitones_.next();
@@ -309,12 +368,32 @@ void FeedbackLine::updateWindow() noexcept {
     }
 }
 
-void FeedbackLine::store(Stereo input, Stereo feedback, int i) noexcept {
+void FeedbackLine::store(Stereo input, Stereo feedback, int i, double held) noexcept {
     const double in = input_.next(), drive = drive_.next(), freeze = freeze_.next();
     Stereo x{input.l * in + feedback.l, input.r * in + feedback.r};
     if (resonator_.active()) x = resonator_.process({input.l * in, input.r * in}, feedback);
     x = space_.inLoop(x);
     x = saturation_.process(x, drive, oversampled_[i]);
+    const double air = std::min(1.0, 10.0 * (0.98 - held));
+    if (air > 0.0) {
+        Stereo y = x;
+        for (int k = 0; k < 2; ++k) y = {airL_[k].process(y.l, airC_[k]).low, airR_[k].process(y.r, airC_[k]).low};
+        x = {x.l + air * (y.l - x.l), x.r + air * (y.r - x.r)};
+    }
+    const double lifted = std::min(1.0, 10.0 * (std::abs(held - 1.0) - 0.02));
+    if (lifted > 0.0) {
+        Stereo y = x;
+        for (int k = 0; k < 2; ++k) y = {groundL_[k].process(y.l, groundC_[k]).high, groundR_[k].process(y.r, groundC_[k]).high};
+        const Stereo below{x.l - y.l, x.r - y.r};
+        // What the filter takes away contains its phase shift too; a steady tone at 60 Hz leaves
+        // about 40 % of its power there. Low-pass once more to see only the real sub-audio part.
+        const double bl = belowL_.lowpass(below.l, belowK_), br = belowR_.lowpass(below.r, belowK_);
+        groundPower_ += (bl * bl + br * br - groundPower_) * groundK_;
+        fullPower_ += (x.l * x.l + x.r * x.r - fullPower_) * groundK_;
+        const double share = groundPower_ / std::max(fullPower_, 1e-12);
+        const double ground = lifted * std::clamp(20.0 * (share - 0.03), 0.0, 1.0);
+        x = {x.l + ground * (y.l - x.l), x.r + ground * (y.r - x.r)};
+    }
     if (spectralIn_[i] > 0.0 || spectralFill_ > 0) {
         const Stereo s = spectral_.process(x);
         x = {x.l + spectralIn_[i] * (s.l - x.l), x.r + spectralIn_[i] * (s.r - x.r)};

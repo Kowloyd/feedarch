@@ -7,8 +7,6 @@
 
 namespace feedarch {
 
-using ParameterValues = std::array<float, kNumParams>;
-
 // Movement is calculated on a 0-1 scale on which equal steps sound equal: logarithmic for
 // frequencies and times, linear for the rest.
 inline bool isLogarithmic(const ParameterInfo& i) noexcept {

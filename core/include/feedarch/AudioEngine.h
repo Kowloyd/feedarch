@@ -2,6 +2,7 @@
 #include "feedarch/ControlEngine.h"
 #include "feedarch/FeedbackLine.h"
 #include "feedarch/MasterProcessor.h"
+#include "feedarch/MemoryEngine.h"
 #include "feedarch/Parameters.h"
 
 namespace feedarch {
@@ -39,6 +40,12 @@ public:
     float loopGain() const noexcept { return loopGain_.load(std::memory_order_relaxed); }
     float governorGain() const noexcept { return governorGain_.load(std::memory_order_relaxed); }
 
+    // The sound itself, for the user's "Save sound with project" choice: everything in the loops and
+    // a held memory. Neither may run at the same time as process(). Call restoreSound() after
+    // prepare() and after setting the parameters. Returns false, changing nothing, for bad data.
+    std::vector<std::uint8_t> saveSound() const;
+    bool restoreSound(const std::vector<std::uint8_t>& data);
+
     int latencySamples() const noexcept { return limiter_.latency(); }
 
 private:
@@ -53,7 +60,7 @@ private:
     double value(int line, LineParam p) const noexcept { return value(lineParam(line, p)); }
 
     ParameterStore params_;
-    ParameterValues base_{}, value_{}, previous_{}; // as set by the user, as it sounds, one step earlier
+    ParameterValues base_ = defaultValues(), value_{}, previous_{}; // as set by the user, as it sounds, one step earlier
     std::array<std::atomic<float>, kNumParams> sounding_{};
     ControlEngine control_;
     Mailbox<ControlProgram> programs_;
@@ -62,10 +69,13 @@ private:
     double songPosition_ = 0.0;
     int untilStep_ = 0, refresh_ = 0;
     double inputPeak_ = 0.0, outputPeak_ = 0.0;
+    bool keepSound_ = false; // a restored sound is waiting to be heard
     int quietFor_ = 0; // samples since the lines were last audible
     std::array<FeedbackLine, kNumLines> lines_;
     FeedbackMatrix matrix_;
     std::atomic<float> loopGain_{0.0f}, governorGain_{1.0f};
+    InfiniteFeedback infinite_;
+    MemoryEngine memory_;
     MasterProcessor master_;
     LookaheadLimiter limiter_;
     Smoother inputGain_, dryGain_, wetGain_, outputGain_;

@@ -75,6 +75,7 @@ public:
     void prepare(double sampleRate, std::uint32_t seed) noexcept;
     void reset() noexcept;
     void apply(const Settings& s, bool snap) noexcept;
+    void setPitch(double semitones) noexcept { s_.semitones = semitones; }
     bool active() const noexcept { return !amount_.settledAt(0.0); }
     Stereo process(Stereo x, const History& h, double loopDelay, int ahead) noexcept;
 

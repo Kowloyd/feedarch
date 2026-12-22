@@ -1,6 +1,6 @@
 # FEEDARCH
 
-Experimental feedback processor. Version 0.6.0 contains **Phases 1 to 5**: the
+Experimental feedback processor. Version 0.8.0 contains **Phases 1 to 7**: the
 framework-independent DSP core with eight stereo feedback lines and the 8 x 8 matrix. There is no
 plugin or GUI yet.
 
@@ -17,6 +17,8 @@ The thread build is slow; `feedarch_tests --only thread` runs just the test that
 
 ## Listen
 
+    build/feedarch_random random.wav 1    # RANDOM ALL from a seed, then MUTATE
+    build/feedarch_infinite infinite.wav    # INFINITE and memory
     build/feedarch_evolve evolve.wav    # LFOs, a timeline and autonomous evolution
     build/feedarch_render --pluck out.wav --tail 30 line1.delay=730 line1.feedback=100
     build/feedarch_render my.wav out.wav --tail 60 line1.feedback=115 line1.filter=6000 line2.enabled=1 line2.pitch=12
@@ -62,6 +64,21 @@ Run `feedarch_render` without arguments to list the parameters.
 - `regeneration`: makes up for what the loops lose, so a sound can go on without end.
 - Everything random comes from `seed` and restarts with the host's transport. If the plugin is
   silent when playback starts, a bounce is identical to playback.
+- INFINITE (`infinite`): shuts out new input and holds what is in the loops at the level it had.
+  `infinite.release` sets how slowly it lets go, `infinite.input` how much new sound still enters,
+  `infinite.freeze` freezes all lines, `infinite.propagation` replants fragments so that the sound
+  keeps changing. While it is on, transposing lines go two passes up and two back.
+- Memory (`memory.*`): remembers the last 60 s of input, lines or both. Plays loops at any speed and
+  direction, stands still, or scatters fragments, into the lines or to the output.
+- `saveSound()` and `restoreSound()` store what is in the loops and a held memory, for projects that
+  should reopen with their sound. They must not run at the same time as `process()`.
+- Randomize (`RandomizeEngine.h`): RANDOM ALL, ROUTING, CHARACTER and EVOLUTION with intensity 0 to
+  100 %, locks for single parameters, lines and modules, repeatable seeds, and a history of 32.
+  With `Audition` it listens to every candidate in the background and drops silent, shrill or
+  repeated ones. Levels, mix, mute, solo, freeze, INFINITE, memory and the seed are never touched.
+- Mutate (`MutateEngine.h`): changes a sound step by step. With `preserveCharacter` it never strays
+  further from the original than the depth allows, however long it runs.
+- `ParameterStore::setAll()` applies a whole configuration at once.
 - The matrix: `line2.from5=60` sends line 5 into line 2. All 64 connections work, -120 to 120 %;
   a line's connection to itself is its feedback control. Sends are taken before width, pan, output
   level and mute, so a muted line still feeds the others.
@@ -75,6 +92,18 @@ Run `feedarch_render` without arguments to list the parameters.
 
 ## Known limits
 
+- Listening to a candidate takes one to two seconds and a second engine's memory (about 70 MB at
+  48 kHz). It must run in the background.
+- A seed gives the same result only from the same starting configuration, locks and version. The
+  history therefore keeps the complete values.
+- The governor decides once per pass. With delays of several seconds, an overload is therefore
+  caught by the safety curve first and by the governor one pass later.
+- Loops the governor has to hold back slowly lose content above about 12 kHz. Otherwise an almost
+  inaudible whistle can take them over.
+- INFINITE holds the energy stored in the loops. The audible level can still move by several dB,
+  because lines add up differently as the sound changes.
+- After release, the output follows the falling level by up to one loop length.
+- `saveSound()` keeps the loops and a held memory, not the tails of reverb, resonators and diffusion.
 - Movement is calculated about every 1.3 ms and smoothed over 20 to 50 ms, so LFOs above roughly
   10 Hz lose depth.
 - Delay times are not part of the default evolution. They can be modulated, but change by crossfade.

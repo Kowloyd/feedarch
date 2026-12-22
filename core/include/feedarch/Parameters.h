@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
@@ -13,7 +14,10 @@ inline constexpr int kNumLines = 8;
 // Parameters of the whole plugin. The line parameters follow them in the same index space.
 enum class Param : std::size_t { InputLevel, OutputLevel, Mix, Oversampling,
     MasterFilterType, MasterFilter, MasterResonance, MasterSaturation, MasterCompressor, MasterWidth,
-    MasterMovement, MasterMoveRate, Reverb, ReverbSize, ReverbDecay, ReverbDamping, Regeneration, FirstLine };
+    MasterMovement, MasterMoveRate, Reverb, ReverbSize, ReverbDecay, ReverbDamping, Regeneration,
+    Infinite, InfiniteRelease, InfiniteInput, InfiniteFreeze, Propagation,
+    MemorySource, MemoryHold, MemoryMode, MemoryPosition, MemoryLength, MemorySpeed, MemoryToLines, MemoryToOutput,
+    MemoryRegeneration, FirstLine };
 
 // Parameters that each of the eight lines has.
 enum class LineParam : std::size_t {
@@ -99,6 +103,20 @@ constexpr std::array<ParameterInfo, kNumParams> makeParameterInfo() {
     a[14] = {0x001A, 0, "reverb.decay", "s", 0.2f, 60, 3};
     a[15] = {0x001B, 0, "reverb.damping", "Hz", 500, 20000, 7000};
     a[16] = {0x001C, 0, "regeneration", "%", 0, 100, 0}; // makes up for what the loops lose
+    a[17] = {0x001D, 0, "infinite", "switch", 0, 1, 0};
+    a[18] = {0x001E, 0, "infinite.release", "s", 0.05f, 60, 3};
+    a[19] = {0x001F, 0, "infinite.input", "%", 0, 100, 0}; // new input let in while INFINITE is on
+    a[20] = {0x0020, 0, "infinite.freeze", "switch", 0, 1, 0}; // freezes all lines
+    a[21] = {0x0021, 0, "infinite.propagation", "%", 0, 100, 0};
+    a[22] = {0x0022, 0, "memory.source", "choice", 0, 2, 2}; // see MemorySource
+    a[23] = {0x0023, 0, "memory.hold", "switch", 0, 1, 0};
+    a[24] = {0x0024, 0, "memory.mode", "choice", 0, 2, 0}; // see MemoryMode
+    a[25] = {0x0025, 0, "memory.position", "s", 0.05f, 59, 4}; // seconds ago
+    a[26] = {0x0026, 0, "memory.length", "s", 0.05f, 20, 2};
+    a[27] = {0x0027, 0, "memory.speed", "%", -200, 200, 100};
+    a[28] = {0x0028, 0, "memory.to.lines", "%", 0, 100, 0};
+    a[29] = {0x0029, 0, "memory.to.output", "%", 0, 100, 0};
+    a[30] = {0x002A, 0, "memory.regeneration", "%", 0, 100, 0};
 
     // Starting points that already differ in time, colour and position. The full identities
     // (resonator, spectral, granular ...) need the modules of Phase 4.
@@ -219,10 +237,35 @@ inline std::string parameterKey(const ParameterInfo& i) {
     return i.line == 0 ? std::string(i.name) : "line" + std::to_string(i.line) + "." + i.name;
 }
 
-// Any thread may write, the audio thread reads. Each value is independent; applying a whole
-// preset atomically needs the snapshot mailbox planned for Phase 7.
+using ParameterValues = std::array<float, kNumParams>;
+
+inline ParameterValues defaultValues() noexcept {
+    ParameterValues v{};
+    for (std::size_t i = 0; i < kNumParams; ++i) v[i] = kParameterInfo[i].def;
+    return v;
+}
+
+// Any thread may write single values. Whole configurations (presets, Randomize, scenes) are
+// written by one thread at a time with setAll(); the audio thread never sees half of one.
 class ParameterStore {
 public:
+    void setAll(const ParameterValues& v) noexcept {
+        version_.fetch_add(1, std::memory_order_acq_rel); // odd: being written
+        for (std::size_t i = 0; i < kNumParams; ++i)
+            if (std::isfinite(v[i])) values_[i].store(std::min(std::max(v[i], kParameterInfo[i].min), kParameterInfo[i].max), std::memory_order_release);
+        version_.fetch_add(1, std::memory_order_release);
+    }
+    // Copies everything. Returns false, with `out` unchanged, if a configuration is just being
+    // written; the audio thread then simply goes on with what it has.
+    bool readAll(ParameterValues& out) const noexcept {
+        const unsigned before = version_.load(std::memory_order_acquire);
+        if (before % 2 != 0) return false;
+        ParameterValues copy;
+        for (std::size_t i = 0; i < kNumParams; ++i) copy[i] = values_[i].load(std::memory_order_acquire);
+        if (version_.load(std::memory_order_relaxed) != before) return false;
+        out = copy;
+        return true;
+    }
     ParameterStore() noexcept {
         for (std::size_t i = 0; i < kNumParams; ++i) values_[i].store(kParameterInfo[i].def);
     }
@@ -241,6 +284,7 @@ public:
 private:
     static_assert(std::atomic<float>::is_always_lock_free);
     std::array<std::atomic<float>, kNumParams> values_;
+    std::atomic<unsigned> version_{0};
 };
 
 } // namespace feedarch

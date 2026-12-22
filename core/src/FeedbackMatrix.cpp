@@ -14,6 +14,8 @@ void FeedbackMatrix::prepare(double sampleRate) noexcept {
     for (auto* g : {&now_, &before_}) for (auto& s : g->gain) s.prepare(sampleRate, 0.02);
     regeneration_.prepare(sampleRate, 0.05);
     fadeLength_ = std::max(1, static_cast<int>(std::lround(0.05 * sampleRate)));
+    rampLength_ = std::max(1, static_cast<int>(std::lround(0.02 * sampleRate)));
+    for (auto* g : {&now_, &before_}) g->hold.fill({});
     fadeLeft_ = 0;
     regroup_ = true;
 }
@@ -60,8 +62,9 @@ double FeedbackMatrix::gainBound(const MatrixGains& gains, unsigned members) noe
     return bound;
 }
 
-void FeedbackMatrix::apply(const MatrixGains& gains, unsigned recirculating, bool snap) noexcept {
-    const bool changed = snap || gains != target_ || recirculating != recirculating_;
+void FeedbackMatrix::apply(const MatrixGains& gains, unsigned recirculating, bool snap, bool infinite) noexcept {
+    const bool changed = snap || gains != target_ || recirculating != recirculating_ || infinite != infinite_;
+    infinite_ = infinite;
     if (changed) {
         target_ = gains;
         recirculating_ = recirculating;
@@ -81,21 +84,29 @@ void FeedbackMatrix::apply(const MatrixGains& gains, unsigned recirculating, boo
         if (!snap && fadeLeft_ > 0) return; // finish the running crossfade first, then try again
         before_ = now_;
         now_.members = groups;
+        for (int k = 0; k < kNumLines; ++k) { // carry on from the gain each line had, and decide at once
+            const unsigned old = before_.members[at(k)];
+            now_.hold[at(k)] = {};
+            if (!snap && old != 0) now_.hold[at(k)].value = now_.hold[at(k)].target = before_.hold[at(std::countr_zero(old))].value;
+        }
         fadeLeft_ = snap ? 0 : fadeLength_;
         snap = true; // the gains of a new group have no history to ramp from
     }
     regroup_ = false;
     worstGain_ = 0.0;
+    MatrixGains sounding = target_; // INFINITE makes every line feed back a little, see mix()
+    if (infinite_)
+        for (std::size_t k = 0; k < sounding.size(); ++k) sounding[k][k] = std::max(std::abs(sounding[k][k]), InfiniteFeedback::kLeastFeedback);
     for (int k = 0; k < kNumLines; ++k) {
         const unsigned m = now_.members[at(k)];
         if (!(recirculating_ & bit(k)) || std::countr_zero(m) != k) continue;
-        const double bound = std::has_single_bit(m) ? std::abs(target_[at(k)][at(k)]) : gainBound(target_, m);
+        const double bound = std::has_single_bit(m) ? std::abs(sounding[at(k)][at(k)]) : gainBound(sounding, m);
         snap ? now_.gain[at(k)].snap(bound) : now_.gain[at(k)].setTarget(bound);
         worstGain_ = std::max(worstGain_, bound);
     }
 }
 
-void FeedbackMatrix::mix(const Stereo (*loop)[kChunk], unsigned running, Stereo (*back)[kChunk], int n) noexcept {
+void FeedbackMatrix::mix(const Stereo (*loop)[kChunk], unsigned running, Stereo (*back)[kChunk], int n, const InfiniteFeedback& infinite) noexcept {
     for (int to = 0; to < kNumLines; ++to) {
         std::fill_n(back[to], n, Stereo{});
         for (int from = 0; from < kNumLines; ++from) {
@@ -103,8 +114,12 @@ void FeedbackMatrix::mix(const Stereo (*loop)[kChunk], unsigned running, Stereo 
             auto& s = send_[at(to)][at(from)];
             const bool audible = (running & bit(from)) && (running & bit(to));
             for (int i = 0; i < n; ++i) {
-                const double g = s.next();
-                if (from == to) self_[to][i] = g;
+                double g = s.next();
+                if (from == to) {
+                    const double least = InfiniteFeedback::kLeastFeedback * infinite.holding(i);
+                    if (std::abs(g) < least) g = g < 0.0 ? -least : least;
+                    self_[to][i] = g;
+                }
                 if (!audible) continue;
                 back[to][i].l += loop[from][i].l * g;
                 back[to][i].r += loop[from][i].r * g;
@@ -124,47 +139,88 @@ double FeedbackMatrix::Law::exponentFor(double loopGain) noexcept {
     return exponent = -0.5 * s * s * (3.0 - 2.0 * s) * steep;
 }
 
-void FeedbackMatrix::evaluate(Grouping& g, const std::array<LoopEnergy, kNumLines>& e, int i, std::array<double, kNumLines>& hold) noexcept {
+void FeedbackMatrix::evaluate(Grouping& g, const std::array<LoopEnergy, kNumLines>& e, int i, std::array<double, kNumLines>& hold, const InfiniteFeedback& infinite) noexcept {
     constexpr double limit = kTargetRms * kTargetRms;
+    constexpr double wanted = kRegenerationRms * kRegenerationRms, silence = kSilenceRms * kSilenceRms;
+    const double scale = infinite.powerScale(i);
     for (int k = 0; k < kNumLines; ++k) {
         const unsigned m = g.members[at(k)];
-        if (m == 0) {
-            hold[at(k)] = 1.0;
-            continue;
-        }
+        hold[at(k)] = 1.0;
+        if (m == 0) continue;
         const int first = std::countr_zero(m);
         if (first != k) {
             hold[at(k)] = hold[at(first)];
             continue;
         }
         const double smoothed = g.gain[at(k)].next();
-        const double exponent = g.law[at(k)].exponentFor(std::has_single_bit(m) ? std::abs(self_[k][i]) : smoothed);
-        hold[at(k)] = 1.0;
-        if (exponent == 0.0 && regenerate_ <= 0.0) continue;
-        double energy = 0.0, length = 0.0;
-        for (int j = k; j < kNumLines; ++j)
-            if (m & bit(j)) {
-                energy += e[at(j)].energy;
-                length += e[at(j)].length;
+        Hold& h = g.hold[at(k)];
+        h.untilNext -= 1.0;
+        if (h.untilNext <= 0.0) {
+            double energy = 0.0, length = 0.0, held = 0.0;
+            for (int j = k; j < kNumLines; ++j)
+                if (m & bit(j)) {
+                    energy += e[at(j)].energy;
+                    length += e[at(j)].length;
+                    held += heldPower_[at(j)] * e[at(j)].length;
+                }
+            const double power = 0.5 * energy / length;
+            const double exponent = g.law[at(k)].exponentFor(std::has_single_bit(m) ? std::abs(self_[k][i]) : smoothed);
+            double goal = 1.0, steepness = 1.0;
+            if (power > limit) {
+                goal = std::pow(power / limit, exponent);
+                steepness = std::max(1.0, -2.0 * exponent);
             }
-        const double power = 0.5 * energy / length;
-        if (power > limit) hold[at(k)] = std::pow(power / limit, exponent);
-        constexpr double wanted = kRegenerationRms * kRegenerationRms, silence = kSilenceRms * kSilenceRms;
-        if (regenerate_ > 0.0 && power < wanted && power > silence) {
-            // Eases out towards silence, so that noise is never pulled up from nothing.
-            const double present = std::min(1.0, 0.1 * (power / silence - 1.0));
-            const double boost = std::min(kMostBoost, std::pow(wanted / power, 0.5 * regenerate_));
-            hold[at(k)] = 1.0 + present * (boost - 1.0);
+            if (regenerate_ > 0.0 && power > silence && power < wanted) {
+                const double boost = std::min(kMostBoost, std::pow(wanted / power, 0.5 * regenerate_));
+                // Eases out towards silence, so that noise is never pulled up from nothing.
+                goal = 1.0 + std::min(1.0, 0.1 * (power / silence - 1.0)) * (boost - 1.0);
+            }
+            const double keep = scale * held / length;
+            const bool track = keep > silence && power > silence;
+            if (track) {
+                // INFINITE: a controller finds the one gain at which this group neither grows nor
+                // fades. It halves the error with every pass and does not overshoot.
+                const double error = std::log(power / keep);
+                if (h.tracking) {
+                    h.target *= std::exp(-0.5 * (0.25 * error + 0.75 * (error - h.lastError)));
+                } else {
+                    const double loop = std::has_single_bit(m) ? std::abs(self_[k][i]) : smoothed;
+                    h.target = 1.0 / std::max(loop, InfiniteFeedback::kLeastFeedback); // first guess: no losses but the feedback setting
+                }
+                h.lastError = error;
+                // On release it only slows the fall; it never pushes down what is louder.
+                h.target = std::clamp(h.target, infinite.on() ? 1.0 / kMostBoost : goal, kMostBoost);
+            } else {
+                // One pass passes before a decision shows its effect, so a steep law must move in
+                // smaller steps or it would overshoot. This way it settles on one constant gain.
+                h.target *= std::pow(goal / h.target, 1.0 / steepness);
+            }
+            h.tracking = track;
+            h.untilNext += std::max(1.0, length / std::popcount(m));
+            h.ramp = std::max(1, static_cast<int>(std::min(h.untilNext, static_cast<double>(rampLength_))));
+            h.step = (h.target - h.value) / h.ramp;
         }
+        if (h.ramp > 0) h.value = --h.ramp == 0 ? h.target : h.value + h.step;
+        hold[at(k)] = h.value;
     }
 }
 
-void FeedbackMatrix::govern(const std::array<LoopEnergy, kNumLines>& e, int i, std::array<double, kNumLines>& hold) noexcept {
+void FeedbackMatrix::govern(const std::array<LoopEnergy, kNumLines>& e, int i, std::array<double, kNumLines>& hold, const InfiniteFeedback& infinite) noexcept {
     regenerate_ = regeneration_.next();
-    evaluate(now_, e, i, hold);
+    if (infinite.on()) {
+        const bool taken = activation_ != infinite.activations();
+        if (activation_ != infinite.activations()) {
+            heldPower_.fill(0.0);
+            for (auto& h : now_.hold) h.untilNext = 0.0;
+        }
+        activation_ = infinite.activations();
+        for (std::size_t k = 0; k < heldPower_.size(); ++k)
+            if (taken || infinite.letsInputIn()) heldPower_[k] = std::max(heldPower_[k], std::min(kTargetRms * kTargetRms, 0.5 * e[k].energy / e[k].length));
+    }
+    evaluate(now_, e, i, hold, infinite);
     if (fadeLeft_ == 0) return;
     std::array<double, kNumLines> old;
-    evaluate(before_, e, i, old);
+    evaluate(before_, e, i, old, infinite);
     const double t = static_cast<double>(fadeLeft_--) / fadeLength_;
     for (std::size_t k = 0; k < hold.size(); ++k) hold[k] += t * (old[k] - hold[k]);
 }
