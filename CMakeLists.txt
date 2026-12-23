@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(FEEDARCH VERSION 0.9.0 LANGUAGES CXX)
+project(FEEDARCH VERSION 0.10.0 LANGUAGES CXX)
 
 if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
@@ -7,6 +7,7 @@ endif()
 
 option(FEEDARCH_BUILD_TESTS "Build the DSP tests" ON)
 option(FEEDARCH_BUILD_TOOLS "Build the offline renderer" ON)
+option(FEEDARCH_BUILD_PLUGIN "Build the plugin (needs JUCE)" OFF)
 set(FEEDARCH_SANITIZE "" CACHE STRING "Sanitizers, e.g. address,undefined or thread")
 
 find_package(Threads REQUIRED) # for the thread that writes recordings
@@ -59,4 +60,8 @@ if(FEEDARCH_BUILD_TESTS)
   add_test(NAME soak_30min COMMAND feedarch_tests --soak 30)
   add_test(NAME soak_60min COMMAND feedarch_tests --soak 60)
   set_tests_properties(soak_30min soak_60min PROPERTIES LABELS soak TIMEOUT 1800)
+endif()
+
+if(FEEDARCH_BUILD_PLUGIN)
+  add_subdirectory(plugin)
 endif()

@@ -1,8 +1,8 @@
 # FEEDARCH
 
-Experimental feedback processor. Version 0.9.0 contains **Phases 1 to 8**: the
-framework-independent DSP core with eight stereo feedback lines and the 8 x 8 matrix. There is no
-plugin or GUI yet.
+Experimental feedback processor. Version 0.10.0 contains **Phases 1 to 8** and a trial plugin: the
+framework-independent DSP core with eight stereo feedback lines and the 8 x 8 matrix. The
+plugin in `plugin/` (AU, VST3, standalone) has a plain window; the final one comes in Phase 10.
 
 ## Build and test
 
@@ -14,6 +14,13 @@ Needs CMake 3.22+ and a C++20 compiler. There are no other dependencies.
 
 Sanitizers: `-DFEEDARCH_SANITIZE=address,undefined` or `-DFEEDARCH_SANITIZE=thread`.
 The thread build is slow; `feedarch_tests --only thread` runs just the test that uses two threads.
+
+## Plugin
+
+    cmake -B build -DCMAKE_BUILD_TYPE=Release -DFEEDARCH_BUILD_PLUGIN=ON
+
+downloads JUCE 8.0.10 and also builds the plugin and a host test. `.github/workflows/build.yml` does
+this for Mac and Windows when started by hand. Installation: `docs/INSTALL.md`.
 
 ## Listen
 
@@ -33,6 +40,7 @@ Run `feedarch_render` without arguments to list the parameters.
 | Path | Contents |
 |---|---|
 | `core/` | The DSP library. Links only the C++ standard library. |
+| `plugin/` | The JUCE plugin and its host test. The only folder that knows JUCE. |
 | `tests/` | Signal tests, plus 30- and 60-minute feedback sessions |
 | `tools/` | Offline WAV renderer and the programs that made the demos |
 | `docs/ARCHITECTURE.md` | Architecture, decisions, risks, roadmap and measured results of every phase |
@@ -100,6 +108,7 @@ Run `feedarch_render` without arguments to list the parameters.
 
 ## Known limits
 
+- The trial plugin has no editor for the timeline and no locks for Randomize.
 - Types and switches cannot glide between scenes; they change halfway through.
 - A scene glide does not replace what is already in the loops.
 - "Lines only" recordings can exceed 0 dBFS. Use 32-bit float for them.

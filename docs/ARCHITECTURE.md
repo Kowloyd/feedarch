@@ -380,3 +380,23 @@ Recording never blocks the sound. The audio thread writes to a four-second buffe
 - If the program crashes during a recording, the file is complete only up to the last few seconds.
 - Files above 4 GB continue in a second file, because WAV cannot hold more.
 - Lines Only is recorded before the global mix, output level and limiter, so it can exceed 0 dBFS. Use 32-bit float for it.
+
+## Trial plugin before Phase 9
+
+A JUCE plugin with a plain window now wraps the engine: AU for Logic, VST3 for Ableton Live. It exists so that presets can be judged by ear on real material. The final window comes in Phase 10.
+
+| Check, on Linux | Result |
+| --- | --- |
+| Plugin against the engine alone | Identical output |
+| pluginval at its strictest level (10), window included | Passed |
+| Project saved and reopened, with scenes | All values identical |
+| Sound held by INFINITE after reopening | Within 0.2 dB |
+| All parameters moving while audio runs, at three sample rates | No invalid output, no memory errors |
+
+**Faults found and fixed.**
+
+- After a change to a lower sample rate, diffusion and the comb filter wrote past the end of their memory. In a DAW this could have been a crash.
+- After any change of sample rate, a line kept the pitch step of the old rate and was out of tune.
+- A sound held by INFINITE faded after reopening, because its level was read before the loop had been measured.
+
+The Mac and Windows versions have not been built yet.

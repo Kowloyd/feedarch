@@ -1,0 +1,63 @@
+# Builds the plugin for Mac and Windows and tests it there. Start it by hand on the "Actions" page;
+# the finished plugins are at the bottom of the run's page, under "Artifacts".
+name: Build plugin
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: Mac, os: macos-latest, arch: "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64 -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0" }
+          - { name: Windows, os: windows-latest, arch: "" }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configure
+        run: |
+          IFS=' ' read -ra arch <<< "${{ matrix.arch }}"
+          cmake -B build -DCMAKE_BUILD_TYPE=Release -DFEEDARCH_BUILD_PLUGIN=ON -DFEEDARCH_BUILD_TOOLS=OFF "${arch[@]}"
+
+      - name: Build
+        run: cmake --build build --config Release --parallel
+
+      - name: Collect
+        run: |
+          mkdir -p out
+          find build/plugin/FEEDARCH_artefacts -maxdepth 4 \( -name FEEDARCH.vst3 -o -name FEEDARCH.component -o -name FEEDARCH.app -o -name FEEDARCH.exe \) -prune -exec cp -R {} out/ \;
+          cp docs/INSTALL.md out/
+          ls out
+
+      - name: Sign for this computer only and check the Audio Unit
+        if: runner.os == 'macOS'
+        run: |
+          for p in out/*.vst3 out/*.component out/*.app; do codesign --force --deep --sign - "$p"; done
+          mkdir -p ~/Library/Audio/Plug-Ins/Components
+          cp -R out/FEEDARCH.component ~/Library/Audio/Plug-Ins/Components/
+          killall -9 AudioComponentRegistrar || true
+          auval -v aufx Fa08 Fdar
+
+      # ditto keeps the Mac bundles' permissions, which the upload step would lose.
+      - name: Pack
+        if: runner.os == 'macOS'
+        run: ditto -c -k --sequesterRsrc out FEEDARCH-Mac.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: FEEDARCH-${{ matrix.name }}
+          path: ${{ matrix.name == 'Mac' && 'FEEDARCH-Mac.zip' || 'out' }}
+
+      - name: Test
+        run: ctest --test-dir build -C Release --output-on-failure -LE soak
