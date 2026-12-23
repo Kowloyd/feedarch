@@ -15,6 +15,7 @@ void FilterProcessor::prepare(double sampleRate) {
     sampleRate_ = sampleRate;
     fadeLength_ = std::max(1, static_cast<int>(std::lround(0.03 * sampleRate)));
     comb_.assign(static_cast<std::size_t>(std::ceil(sampleRate / 20.0)) + 4, Stereo{});
+    combWrite_ = 0; // the old position may lie beyond a shorter buffer
     reset();
 }
 

@@ -36,6 +36,8 @@ void FeedbackLine::prepare(double sampleRate, int index) {
         s->prepare(sampleRate, 0.02);
     for (auto* s : {&semitones_, &filterHz_, &resonance_, &drive_, &modDepth_, &modHz_}) s->prepare(sampleRate, 0.03);
     dcForBlend_ = -1.0;
+    shiftFor_ = shiftStep_ = 0.0; // was calculated for the old sample rate
+    shiftRatio_ = 1.0;
     belowK_ = OnePole::coefficient(8.0, sampleRate);
     groundK_ = 1.0 - std::exp(-1.0 / (0.3 * sampleRate));
     filter_.prepare(sampleRate);
@@ -75,7 +77,9 @@ void FeedbackLine::reset() noexcept {
     delay_ = nextDelay_ = wantedDelay_;
     latency_ = nextLatency_ = wantedLatency_;
     spectralLatency_ = nextSpectral_ = wantedSpectral_;
-    fadeLeft_ = 0;
+    fadeLeft_ = spectralFill_ = 0;
+    homeCount_ = 0.0;
+    pitchSign_ = 1.0;
     modPhase_ = shiftPhase_ = headOffset_[0] = headOffset_[1] = 0.0;
     cleared_ = bufferL_.size();
 }

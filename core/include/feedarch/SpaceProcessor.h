@@ -10,7 +10,7 @@ namespace feedarch {
 // whole number of samples, where it is lossless.
 class GlidingDelay {
 public:
-    void prepare(double maxSamples) { data_.assign(static_cast<std::size_t>(maxSamples) + 4, 0.0); clear(); }
+    void prepare(double maxSamples) { data_.assign(static_cast<std::size_t>(maxSamples) + 4, 0.0); write_ = 0; clear(); }
     void clear() noexcept { filled_ = 0; }  // forgets the audio without touching the memory
     void setLength(double samples, bool snap) noexcept {
         target_ = std::clamp(std::round(samples), 1.0, static_cast<double>(data_.size() - 3));

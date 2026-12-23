@@ -363,6 +363,13 @@ bool AudioEngine::restoreSound(const std::vector<std::uint8_t>& data) {
     for (std::size_t k = 0; k < lines_.size(); ++k) lines_[k].importLoop(blocks[k], rate);
     memory_.importHeld(blocks[kNumLines], rate);
     keepSound_ = true;
+    // Know the energy of every loop before the first sample, or INFINITE would hold a wrong level.
+    params_.readAll(base_);
+    if (const SceneBank* bank = scenes_.take()) scenePlayer_.setBank(*bank);
+    value_ = scenePlayer_.active(base_) ? scenePlayer_.step(base_) : base_;
+    scenePlayer_.snap();
+    applyParameters(true);
+    for (auto& line : lines_) line.measureLoop();
     return true;
 }
 

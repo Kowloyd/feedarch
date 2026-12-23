@@ -66,6 +66,10 @@ public:
     void read(Stereo* loop, int n) noexcept;
 
     LoopEnergy loopEnergy() const noexcept;
+    // Measures the whole loop at once instead of a few samples at a time. Not for the audio thread.
+    void measureLoop() noexcept {
+        while (window_ != static_cast<std::ptrdiff_t>(nextDelay_)) updateWindow();
+    }
 
     // Stores sample i of the chunk: input plus feedback, both ready-mixed. `held` is the governor's
     // gain. A loop it has to hold back has gain to spare, and in time the tone that loses least takes
